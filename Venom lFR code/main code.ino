@@ -12,7 +12,16 @@
 //   - MAX speed and MIN speed are set from the menu: Speed > Max speed / Min speed.
 //   Only runPID() was changed (marked "TURBO" below). Everything else is unchanged.
 //
-//  *** NEW v5 (SMOOTH HIGH SPEED + LINE LOCK + SMOOTH PRIORITY) ***
+//  *** NEW v6 (MENU: TURBO/LOCK + PRESETS + TURBO ON/OFF + REPORT) ***
+//   1) Menu "Turbo/Lock": Turbo ON/OFF, Turbo err / time / exit, Base end / Min start (speed
+//      levels), Lock jump / hold (Lock hold 0 = line lock OFF), Fork slew.  (all were fixed values)
+//   2) Menu "Presets": Load / Store SAFE - NORMAL - FAST. A preset holds Max / Base / Min speed,
+//      Kp, Kd, Turbo Kp, Turbo Kd. Load = use it now (RUN directly). Store = remember the current
+//      values in that slot. SAVE writes presets to flash with everything else.
+//   3) Run report: shows the % of the run spent in turbo and how many times turbo was left.
+//   NOTE: Settings got new fields and SAVE_MAGIC was changed -> calibrate once and SAVE.
+//
+//  *** v5 (SMOOTH HIGH SPEED + LINE LOCK + SMOOTH PRIORITY) ***
 //   - TURBO now keeps a gentle PD steering (menu: PID tuning > Turbo Kp / Turbo Kd), so the
 //     robot does not drift or wobble at MAX speed. Hysteresis: turbo starts after 150 ms
 //     straight and stops only when the error grows above TURBO_EXIT_ERR (no speed hunting).
@@ -20,6 +29,8 @@
 //     LOCK_HOLD_MS, so the robot stays on the line it started on.
 //   - PRIORITY: Y-fork pick is slew limited (no steering snap), the robot slows down at a
 //     fork, and priority turns (branch / T-bar / T-end) are soft arcs instead of hard spins.
+//   - 3 SPEED LEVELS: straight = MAX speed, light curve = BASE speed, sharp turn / Y-fork /
+//     angle / corner = MIN speed (menu: Speed > Max speed / Base speed / Min speed).
 //   NOTE: Settings got 2 new fields and SAVE_MAGIC was changed -> calibrate once and SAVE.
 //
 //  FIX (compile): enum LineState and struct SaveData are now defined BEFORE the
@@ -222,6 +233,11 @@ enum Priority : uint8_t { PRIO_CENTER = 0, PRIO_LEFT = 1, PRIO_RIGHT = 2 };
 #define DEFAULT_PRIORITY  PRIO_RIGHT    // initial side (change from OLED menu)
 const char *prioNames[3] = {"CENTER", "LEFT", "RIGHT"};
 
+struct Preset {                 // one speed / PID preset (menu: Presets)
+  int   maxS, baseS, minS;
+  float kp, kd, kpT, kdT;
+};
+
 struct Settings {
   float kp = 0.030f;            // same as ESP32
   float ki = 0.000f;
@@ -281,6 +297,24 @@ struct Settings {
   // ---- turbo steering (menu: PID tuning) ----
   float    kpT = 0.020f;        // Turbo Kp (straight line at MAX speed)
   float    kdT = 0.60f;         // Turbo Kd
+
+  // ---- turbo / line lock tuning (menu: Turbo/Lock) ----
+  uint8_t  tbOn     = 1;        // turbo ON / OFF
+  int      tbErr    = 250;      // |error| below this = straight
+  uint16_t tbMs     = 150;      // straight this long -> turbo starts
+  int      tbExit   = 1000;     // |error| above this -> turbo stops
+  uint8_t  baseEnd  = 30;       // curve memory % up to this = BASE speed
+  uint8_t  minStart = 60;       // curve memory % from this = MIN speed
+  int      lockJump = 1400;     // line lock: jump that is ignored
+  uint16_t lockHold = 30;       // line lock: how long it is ignored (0 = lock OFF)
+  int      forkSlew = 200;      // Y-fork: max line position change per loop
+
+  // ---- presets (menu: Presets): SAFE / NORMAL / FAST ----
+  Preset   pre[3] = {
+    {200, 140, 100, 0.030f, 0.45f, 0.015f, 0.50f},
+    {230, 160, 115, 0.030f, 0.45f, 0.020f, 0.60f},
+    {255, 170, 120, 0.030f, 0.50f, 0.020f, 0.70f}
+  };
 };
 Settings cfg;
 Settings savedCfg;              // copy of what is stored in flash (used by the SAVE list screen)
@@ -372,16 +406,18 @@ const int   SHARP_DECEL = 15;
 // ---- STRAIGHT-LINE TURBO (menu: Speed > Max speed / Min speed) ----
 //  |smoothError| < STRAIGHT_ERR for STRAIGHT_MS -> both wheels = MAX speed.
 //  Anything else (turn, angle, Y-fork, corner, sharp turn) -> MIN speed.
-const float STRAIGHT_ERR = 250.0f;
-const unsigned long STRAIGHT_MS = 150;
-const float TURBO_EXIT_ERR  = 1000.0f;   // turbo stops only above this error (hysteresis -> no speed hunting)
+#define STRAIGHT_ERR     ((float)cfg.tbErr)             // menu: Turbo/Lock > Turbo err
+#define STRAIGHT_MS      ((unsigned long)cfg.tbMs)      // menu: Turbo/Lock > Turbo time
+#define HARD_BASE_END    ((float)cfg.baseEnd / 100.0f)  // menu: Turbo/Lock > Base end   (curve memory up to this = BASE speed)
+#define HARD_MIN_START   ((float)cfg.minStart / 100.0f) // menu: Turbo/Lock > Min start  (from this = MIN speed)
+#define TURBO_EXIT_ERR   ((float)cfg.tbExit)            // menu: Turbo/Lock > Turbo exit (hysteresis -> no speed hunting)
 const float TURBO_HARD_IN   = 0.20f;     // turbo may start only if curve memory is below this
 const float TURBO_HARD_OUT  = 0.40f;     // turbo stops if curve memory rises above this
 
 // ---- LINE LOCK + smooth priority ----
-const float LOCK_JUMP = 1400.0f;         // line position jump per loop that is NOT physically possible
-const unsigned long LOCK_HOLD_MS = 30;   // ignore such a jump this long (another line / noise)
-const float FORK_SLEW = 200.0f;          // Y-fork: max change of line position per loop (smooth steering)
+#define LOCK_JUMP     ((float)cfg.lockJump)            // menu: Turbo/Lock > Lock jump
+#define LOCK_HOLD_MS  ((unsigned long)cfg.lockHold)    // menu: Turbo/Lock > Lock hold (0 = OFF)
+#define FORK_SLEW     ((float)cfg.forkSlew)            // menu: Turbo/Lock > Fork slew
 
 // ---- junction (disabled: this track has only illusions) ----
 const bool ENABLE_JUNCTION = false;
@@ -874,6 +910,17 @@ bool loadAll() {
   if (cfg.rawErrLim < 500 || cfg.rawErrLim > 3500) cfg.rawErrLim = 2000;         // safety
   if (cfg.wideFull < 12 || cfg.wideFull > NUM_SENSORS) cfg.wideFull = 14;        // safety
   if (cfg.finishCnt < 10 || cfg.finishCnt > NUM_SENSORS) cfg.finishCnt = 14;     // safety
+  if (cfg.tbOn > 1) cfg.tbOn = 1;                                                // safety
+  if (cfg.tbErr < 100 || cfg.tbErr > 800) cfg.tbErr = 250;                       // safety
+  if (cfg.tbMs < 50 || cfg.tbMs > 500) cfg.tbMs = 150;                           // safety
+  if (cfg.tbExit < cfg.tbErr + 100 || cfg.tbExit > 2500) cfg.tbExit = 1000;      // safety
+  if (cfg.baseEnd < 5 || cfg.baseEnd > 90) cfg.baseEnd = 30;                     // safety
+  if (cfg.minStart < cfg.baseEnd + 5 || cfg.minStart > 100) cfg.minStart = 60;   // safety
+  if (cfg.lockJump < 600 || cfg.lockJump > 3000) cfg.lockJump = 1400;            // safety
+  if (cfg.lockHold > 200) cfg.lockHold = 30;                                     // safety
+  if (cfg.forkSlew < 50 || cfg.forkSlew > 1000) cfg.forkSlew = 200;              // safety
+  if (!(cfg.kpT >= 0 && cfg.kpT <= 0.2f)) cfg.kpT = 0.020f;                      // safety
+  if (!(cfg.kdT >= 0 && cfg.kdT <= 5.0f)) cfg.kdT = 0.60f;                       // safety
   memcpy(minV, d.minV, sizeof(minV));
   memcpy(maxV, d.maxV, sizeof(maxV));
   calibrated = d.calibrated;
@@ -1482,7 +1529,10 @@ void runPID(unsigned long ms) {
   if (ms - straightLastMs > 60) { straightSince = 0; turboOn = false; corrT = 0; }   // PID was paused
   straightLastMs = ms;
   float aErr = fabsf(smoothError);
-  if (turboOn) {
+  if (!cfg.tbOn) {                              // Turbo OFF (menu): no MAX-speed boost
+    turboOn = false;
+    straightSince = 0;
+  } else if (turboOn) {
     if (aErr > TURBO_EXIT_ERR || hardness > TURBO_HARD_OUT) { turboOn = false; straightSince = 0; }
   } else if (aErr < STRAIGHT_ERR && hardness < TURBO_HARD_IN) {
     if (straightSince == 0) straightSince = ms;
@@ -1523,8 +1573,17 @@ void runPID(unsigned long ms) {
     return;
   }
 
-  // ---- TURBO: not a straight line (turn / angle / Y-fork / corner) = MIN speed ----
-  int targetBase = MIN_SPEED;
+  // ---- 3 SPEED LEVELS (menu: Speed) ----
+  //   straight line                    = MAX speed  (turbo, above)
+  //   light curve                      = BASE speed
+  //   sharp turn / Y-fork / angle      = MIN speed
+  // hardness (curve memory): <= HARD_BASE_END -> BASE, >= HARD_MIN_START -> MIN, smooth in between
+  float kDen = HARD_MIN_START - HARD_BASE_END;
+  if (kDen < 0.05f) kDen = 0.05f;
+  float kk = (hardness - HARD_BASE_END) / kDen;
+  if (kk < 0) kk = 0;
+  if (kk > 1) kk = 1;
+  int targetBase = BASE_SPEED - (int)((BASE_SPEED - MIN_SPEED) * kk);
   if (ms < slowUntil && targetBase > JUNCTION_SPEED) targetBase = JUNCTION_SPEED;
   if (targetBase < MIN_SPEED) targetBase = MIN_SPEED;
 
@@ -1983,6 +2042,8 @@ struct RunStats {
   uint16_t gaps, gapsOk, corners, uturns, turns, wzones;
   float    maxErr;
   uint32_t loops, sumUs, maxUs, overruns;
+  uint32_t turboMs;                     // time spent in turbo
+  uint16_t turboExits;                  // how many times turbo was left
 };
 RunStats rs = {};
 
@@ -2080,6 +2141,8 @@ void runRobot() {
 
   uint32_t runStartMs = millis();       // stopwatch start
   uint32_t lastTimerDraw = runStartMs;
+  unsigned long tPrevMs = runStartMs;   // run report: turbo time
+  bool tPrev = false;
   bool timerFrozen = false;             // true after bot stopped by losing the line
   uint32_t frozenMs = 0;                // time captured at that moment
   uint32_t pauseStartMs = 0;            // when the current pause began
@@ -2119,6 +2182,11 @@ void runRobot() {
     }
     if (invZone && !prevInv) rs.wzones++;
     if (mode == M_PID && fabsf(smoothError) > rs.maxErr) rs.maxErr = fabsf(smoothError);
+    bool tNow = (mode == M_PID && turboOn);          // run report: turbo time / exits
+    if (tNow) rs.turboMs += ms - tPrevMs;
+    if (tPrev && !tNow) rs.turboExits++;
+    tPrev = tNow;
+    tPrevMs = ms;
 
     // bot started moving again (placed on line by hand) -> resume from frozen time
     if (timerFrozen && mode != M_UTURN) {
@@ -2192,8 +2260,9 @@ void runRobot() {
 //     OK on ON/OFF, LEFT/RIGHT ... = flip to the next choice
 //     "< Back" (or LEFT on an action row) = back to the main menu
 //  Header shows the group name and position (3/7), a scroll bar is on the right.
-enum ActId : uint8_t { ACT_NONE, ACT_RUN, ACT_CAL, ACT_VIEW, ACT_SAVE, ACT_BACK, ACT_MTEST, ACT_RESET, ACT_BAT, ACT_LAPS, ACT_REPORT };
-enum GroupId : uint8_t { G_MAIN, G_PID, G_SPEED, G_TURN, G_SENS, G_SPEC, G_SYS, G_EXT };
+enum ActId : uint8_t { ACT_NONE, ACT_RUN, ACT_CAL, ACT_VIEW, ACT_SAVE, ACT_BACK, ACT_MTEST, ACT_RESET, ACT_BAT, ACT_LAPS, ACT_REPORT,
+                       ACT_LOAD0, ACT_LOAD1, ACT_LOAD2, ACT_STORE0, ACT_STORE1, ACT_STORE2 };
+enum GroupId : uint8_t { G_MAIN, G_PID, G_SPEED, G_TURN, G_SENS, G_SPEC, G_SYS, G_EXT, G_TURBO, G_PRE };
 
 
 const char *const offOn[2]    = {"OFF", "ON"};
@@ -2213,8 +2282,10 @@ const Item mainItems[] = {
   IT_ACT("RUN",          ACT_RUN),
   IT_ACT("Calibrate",    ACT_CAL),
   IT_ACT("Sensor view",  ACT_VIEW),
+  IT_SUB("Presets",      G_PRE),
   IT_SUB("PID tuning",   G_PID),
   IT_SUB("Speed",        G_SPEED),
+  IT_SUB("Turbo/Lock",   G_TURBO),
   IT_SUB("Turns/corner", G_TURN),
   IT_SUB("Line sensor",  G_SENS),
   IT_SUB("Gap/T/Zone",   G_SPEC),
@@ -2306,6 +2377,29 @@ const Item extItems[] = {
   IT_ACT("Battery info", ACT_BAT),
 };
 
+const Item turboItems[] = {
+  IT_ACT("< Back",       ACT_BACK),
+  IT_CHO("Turbo",        tbOn,      1,  offOn),
+  IT_INT("Turbo err",    tbErr,     25, 100, 800,  ""),
+  IT_U16("Turbo time",   tbMs,      10, 50,  500,  "ms"),
+  IT_INT("Turbo exit",   tbExit,    50, 200, 2500, ""),
+  IT_U8 ("Base end",     baseEnd,   5,  5,   90,   "%"),
+  IT_U8 ("Min start",    minStart,  5,  10,  100,  "%"),
+  IT_INT("Lock jump",    lockJump,  100, 600, 3000, ""),
+  IT_U16("Lock hold",    lockHold,  5,  0,   200,  "ms"),
+  IT_INT("Fork slew",    forkSlew,  25, 50,  1000, ""),
+};
+
+const Item preItems[] = {
+  IT_ACT("< Back",       ACT_BACK),
+  IT_ACT("Load SAFE",    ACT_LOAD0),
+  IT_ACT("Load NORMAL",  ACT_LOAD1),
+  IT_ACT("Load FAST",    ACT_LOAD2),
+  IT_ACT("Store SAFE",   ACT_STORE0),
+  IT_ACT("Store NORMAL", ACT_STORE1),
+  IT_ACT("Store FAST",   ACT_STORE2),
+};
+
 struct Menu { const char *title; const Item *items; uint8_t count; };
 #define MENU_OF(t, a) {t, a, (uint8_t)(sizeof(a) / sizeof(a[0]))}
 const Menu menus[] = {                    // order = GroupId
@@ -2317,6 +2411,8 @@ const Menu menus[] = {                    // order = GroupId
   MENU_OF("GAP / T / ZONE",      specItems),
   MENU_OF("SYSTEM",              sysItems),
   MENU_OF("EXTRAS",              extItems),
+  MENU_OF("TURBO / LOCK",        turboItems),
+  MENU_OF("PRESETS",             preItems),
 };
 const uint8_t MENU_COUNT = sizeof(menus) / sizeof(menus[0]);
 
@@ -2342,6 +2438,8 @@ float getVal(const Item &it) {
 void fixSpeeds() {
   if (cfg.minSpd > cfg.base) cfg.minSpd = cfg.base;
   if (cfg.maxSpd < cfg.base) cfg.maxSpd = cfg.base;
+  if (cfg.tbExit < cfg.tbErr + 100) cfg.tbExit = cfg.tbErr + 100;               // exit must be above the straight limit
+  if (cfg.minStart < cfg.baseEnd + 5) cfg.minStart = cfg.baseEnd + 5;           // Min start must be above Base end
 }
 
 void setVal(const Item &it, float v) {
@@ -2488,8 +2586,13 @@ bool confirmSave() {
       if (total == 0) {
         oled.print("SAVE");
         oled.drawFastHLine(0, 9, 128, SSD1306_WHITE);
-        oled.setCursor(0, 20); oled.print("No new changes.");
-        oled.setCursor(0, 32); oled.print("Same as saved data.");
+        if (memcmp(cfg.pre, savedCfg.pre, sizeof(cfg.pre)) != 0) {
+          oled.setCursor(0, 20); oled.print("Presets changed.");
+          oled.setCursor(0, 32); oled.print("OK = save them");
+        } else {
+          oled.setCursor(0, 20); oled.print("No new changes.");
+          oled.setCursor(0, 32); oled.print("Same as saved data.");
+        }
       } else {
         char hb[24];
         snprintf(hb, sizeof(hb), "SAVING %d new", total);
@@ -2752,7 +2855,8 @@ void reportScreen() {
     oled.setCursor(0, 21); oled.print(b);
     snprintf(b, sizeof(b), "Uturn %u Turn %u WZ %u", rs.uturns, rs.turns, rs.wzones);
     oled.setCursor(0, 30); oled.print(b);
-    snprintf(b, sizeof(b), "Max err %d", (int)rs.maxErr);
+    unsigned tbPct = rs.timeMs ? (unsigned)((uint64_t)rs.turboMs * 100 / rs.timeMs) : 0;
+    snprintf(b, sizeof(b), "MaxE %d Tb %u%% x%u", (int)rs.maxErr, tbPct, (unsigned)rs.turboExits);
     oled.setCursor(0, 39); oled.print(b);
     unsigned long avg = rs.loops ? (unsigned long)(rs.sumUs / rs.loops) : 0;
     snprintf(b, sizeof(b), "Loop %lu/%lu ov%lu", avg, (unsigned long)rs.maxUs, (unsigned long)rs.overruns);
@@ -2763,6 +2867,28 @@ void reportScreen() {
   while (digitalRead(BTN_OK)) delay(10);
   waitRelease(BTN_OK);
   resyncButtons();
+}
+
+// ---------------- Presets (menu: Presets) ----------------
+const char *const preNames[3] = {"SAFE", "NORMAL", "FAST"};
+
+void loadPreset(uint8_t i) {                 // use the preset now (RAM). SAVE keeps it after power off.
+  const Preset &p = cfg.pre[i];
+  cfg.maxSpd = p.maxS; cfg.base = p.baseS; cfg.minSpd = p.minS;
+  cfg.kp = p.kp; cfg.kd = p.kd; cfg.kpT = p.kpT; cfg.kdT = p.kdT;
+  fixSpeeds();
+  waitRelease(BTN_OK);
+  message("Preset loaded:", preNames[i], 900);
+  message("Ready - press RUN", "SAVE = keep it", 900);
+}
+
+void storePreset(uint8_t i) {                // remember the current values in this slot
+  Preset &p = cfg.pre[i];
+  p.maxS = cfg.maxSpd; p.baseS = cfg.base; p.minS = cfg.minSpd;
+  p.kp = cfg.kp; p.kd = cfg.kd; p.kpT = cfg.kpT; p.kdT = cfg.kdT;
+  waitRelease(BTN_OK);
+  message("Preset stored:", preNames[i], 900);
+  message("Press SAVE to", "write it to flash", 900);
 }
 
 // ---------------- Navigation ----------------
@@ -2798,6 +2924,8 @@ void doAction(uint8_t id) {
     case ACT_BAT:   batteryScreen();  break;
     case ACT_LAPS:  lapScreen();      break;
     case ACT_REPORT: reportScreen();  break;
+    case ACT_LOAD0: case ACT_LOAD1: case ACT_LOAD2:    loadPreset(id - ACT_LOAD0);   break;
+    case ACT_STORE0: case ACT_STORE1: case ACT_STORE2: storePreset(id - ACT_STORE0); break;
   }
   resyncButtons();
 }
