@@ -5,6 +5,23 @@
 //  Driver  : TB6612FNG        Sensor : 16ch analog MUX (SIG PA1, S0..S3 PA2..PA5)
 //  Display : SSD1306 128x64 I2C (PB8 SCL, PB9 SDA)   Buttons: UP/LEFT/OK/RIGHT/DOWN
 //
+//  *** NEW (STRAIGHT = MAX SPEED, TURN = MIN SPEED) ***
+//   - Straight line : if |smoothError| < STRAIGHT_ERR for STRAIGHT_MS (150 ms)
+//                     both wheels get MAX speed directly (no PID correction).
+//   - Turn / angle / Y-fork / corner / sharp turn : robot runs at MIN speed.
+//   - MAX speed and MIN speed are set from the menu: Speed > Max speed / Min speed.
+//   Only runPID() was changed (marked "TURBO" below). Everything else is unchanged.
+//
+//  *** NEW v5 (SMOOTH HIGH SPEED + LINE LOCK + SMOOTH PRIORITY) ***
+//   - TURBO now keeps a gentle PD steering (menu: PID tuning > Turbo Kp / Turbo Kd), so the
+//     robot does not drift or wobble at MAX speed. Hysteresis: turbo starts after 150 ms
+//     straight and stops only when the error grows above TURBO_EXIT_ERR (no speed hunting).
+//   - LINE LOCK: a sudden jump of the line position (another line / noise) is ignored for
+//     LOCK_HOLD_MS, so the robot stays on the line it started on.
+//   - PRIORITY: Y-fork pick is slew limited (no steering snap), the robot slows down at a
+//     fork, and priority turns (branch / T-bar / T-end) are soft arcs instead of hard spins.
+//   NOTE: Settings got 2 new fields and SAVE_MAGIC was changed -> calibrate once and SAVE.
+//
 //  FIX (compile): enum LineState and struct SaveData are now defined BEFORE the
 //                 first function (prioDir). The Arduino IDE auto-generates function
 //                 prototypes at the first function, so types used in function
@@ -260,6 +277,10 @@ struct Settings {
   int      rawErrLim = 2000;    // PID tuning > Err limit   (was RAW_ERR_LIMIT)
   uint8_t  wideFull  = 14;      // Line sensor > Full bar   (was WIDE_FULL)
   uint8_t  finishCnt = 14;      // Line sensor > Finish cnt (was FINISH_COUNT)
+
+  // ---- turbo steering (menu: PID tuning) ----
+  float    kpT = 0.020f;        // Turbo Kp (straight line at MAX speed)
+  float    kdT = 0.60f;         // Turbo Kd
 };
 Settings cfg;
 Settings savedCfg;              // copy of what is stored in flash (used by the SAVE list screen)
@@ -347,6 +368,20 @@ const int  BRAKE_DROP   = 70;
 #define SHARP_OUTER (cfg.sharpOut)   // menu: Turns > Sharp outer
 #define SHARP_INNER (cfg.sharpIn)   // menu: Turns > Sharp inner
 const int   SHARP_DECEL = 15;
+
+// ---- STRAIGHT-LINE TURBO (menu: Speed > Max speed / Min speed) ----
+//  |smoothError| < STRAIGHT_ERR for STRAIGHT_MS -> both wheels = MAX speed.
+//  Anything else (turn, angle, Y-fork, corner, sharp turn) -> MIN speed.
+const float STRAIGHT_ERR = 250.0f;
+const unsigned long STRAIGHT_MS = 150;
+const float TURBO_EXIT_ERR  = 1000.0f;   // turbo stops only above this error (hysteresis -> no speed hunting)
+const float TURBO_HARD_IN   = 0.20f;     // turbo may start only if curve memory is below this
+const float TURBO_HARD_OUT  = 0.40f;     // turbo stops if curve memory rises above this
+
+// ---- LINE LOCK + smooth priority ----
+const float LOCK_JUMP = 1400.0f;         // line position jump per loop that is NOT physically possible
+const unsigned long LOCK_HOLD_MS = 30;   // ignore such a jump this long (another line / noise)
+const float FORK_SLEW = 200.0f;          // Y-fork: max change of line position per loop (smooth steering)
 
 // ---- junction (disabled: this track has only illusions) ----
 const bool ENABLE_JUNCTION = false;
@@ -501,6 +536,13 @@ float gapK = 0;                          // curve kept inside a gap (0 = straigh
 unsigned long cornerBrakeUntil = 0;      // short hard brake before corner / T-end pivot
 unsigned long lastBarMs = 0;             // last time a T / + bar was under the sensors
 int  thickCand = 0, thickCnt = 0;        // thick line learning
+unsigned long straightSince = 0;         // TURBO: when |smoothError| first went below STRAIGHT_ERR (0 = not straight)
+unsigned long straightLastMs = 0;        // TURBO: last time runPID() ran (detects PID pauses)
+bool  turboOn = false;                   // TURBO active (hysteresis)
+float corrT = 0;                         // TURBO steering correction (filtered)
+unsigned long lockSince = 0;             // LINE LOCK: when the current jump was first seen (0 = none)
+bool  forkNow = false;                   // Y-fork priority pick happened in this loop
+int   turnSoft = 0;                      // 0 = hard pivot, 1 = soft corner turn, 2 = soft branch arc
 
 // ---------------- Sensors ----------------
 uint16_t raw[NUM_SENSORS];
@@ -744,7 +786,7 @@ uint32_t calcCrc(const SaveData &d) {
   return c;
 }
 
-const uint32_t SAVE_MAGIC = 0x4C465700u + NUM_SENSORS;   // settings layout v5 (menu thresholds added) -> old data is ignored once
+const uint32_t SAVE_MAGIC = 0x4C465800u + NUM_SENSORS;   // settings layout v5 (menu thresholds added) -> old data is ignored once
 
 // ---- Direct flash (HAL) : no EEPROM library, sector is chosen from the REAL chip size ----
 static uint32_t flashBase   = 0;
@@ -1131,6 +1173,7 @@ void readLine() {
   stubWide = false;
   stubDir = 0;
   branchEdge = 0;
+  forkNow = false;
 
   // ---- INVERTED ZONE: white line on black background ----
   // many sensors black + a narrow WHITE gap that has black on BOTH sides = white line.
@@ -1240,11 +1283,14 @@ void readLine() {
 
     // Y-fork (line split into a LEFT and a RIGHT path) -> follow priority side
     // (ignored when a blob already contains the old line position = T / + crossing, not a real fork)
+    bool forkPicked = false;
     if (pd != 0 && nB >= 2 && blobLeft && blobRight && !(IGNORE_T_JUNCTION && bestDist == 0)) {
       if (pd < 0) { bestA = bA[0];      bestB = bB[0]; }
       else        { bestA = bA[nB - 1]; bestB = bB[nB - 1]; }
       lastStubDir = pd;
       lastStubMs = millis();
+      forkPicked = true;
+      forkNow = true;
     }
 
     // 2) decide where the REAL line is inside that blob
@@ -1303,6 +1349,22 @@ void readLine() {
       }
     }
     c = constrain(c, -3500.0f, 3500.0f);
+
+    // ---- LINE LOCK: stay on the line we are following ----
+    if (prevFound && !wasLost && mode == M_PID) {
+      if (forkPicked) {                                   // Y-fork: move to the priority branch smoothly
+        c = ref + constrain(c - ref, -FORK_SLEW, FORK_SLEW);
+        lockSince = 0;
+      } else if (w <= LINE_W_MAX && fabsf(c - ref) > LOCK_JUMP) {
+        unsigned long nm = millis();                      // impossible jump = other line / noise
+        if (lockSince == 0) lockSince = nm;
+        if (nm - lockSince < LOCK_HOLD_MS) c = ref;       // keep the old line position for a short time
+      } else {
+        lockSince = 0;
+      }
+    } else {
+      lockSince = 0;
+    }
 
     if (stubWide && stubDir != 0 && w >= STUB_MIN_W) {
       lastStubDir = stubDir;
@@ -1414,6 +1476,31 @@ void runPID(unsigned long ms) {
     return;
   }
 
+  // ---- TURBO: straight line = MAX speed (menu: Speed > Max speed) ----
+  // Gentle PD steering is kept at MAX speed (menu: Turbo Kp / Turbo Kd) -> no drifting, no wobble.
+  // Hysteresis: starts after STRAIGHT_MS of straight line, stops only above TURBO_EXIT_ERR.
+  if (ms - straightLastMs > 60) { straightSince = 0; turboOn = false; corrT = 0; }   // PID was paused
+  straightLastMs = ms;
+  float aErr = fabsf(smoothError);
+  if (turboOn) {
+    if (aErr > TURBO_EXIT_ERR || hardness > TURBO_HARD_OUT) { turboOn = false; straightSince = 0; }
+  } else if (aErr < STRAIGHT_ERR && hardness < TURBO_HARD_IN) {
+    if (straightSince == 0) straightSince = ms;
+    if (ms - straightSince >= STRAIGHT_MS) { turboOn = true; corrT = 0; }
+  } else {
+    straightSince = 0;
+  }
+  if (turboOn) {
+    float rawT = cfg.kpT * smoothError + cfg.kdT * derivative;
+    rawT = constrain(rawT, -90.0f, 90.0f);
+    corrT = 0.5f * rawT + 0.5f * corrT;
+    currentBase = MAX_SPEED;                    // when a turn comes, slowing down starts from here
+    int tl = constrain(MAX_SPEED + (int)corrT, INNER_MIN, MAX_SPEED);
+    int tr = constrain(MAX_SPEED - (int)corrT, INNER_MIN, MAX_SPEED);
+    setMotors(tl, tr);
+    return;
+  }
+
   if (fabsf(smoothError) >= SHARP_ERR) {
     markHard(1.0);
     sharpMode = true;
@@ -1436,7 +1523,8 @@ void runPID(unsigned long ms) {
     return;
   }
 
-  int targetBase = BASE_SPEED - (int)((BASE_SPEED - MIN_SPEED) * hardness);
+  // ---- TURBO: not a straight line (turn / angle / Y-fork / corner) = MIN speed ----
+  int targetBase = MIN_SPEED;
   if (ms < slowUntil && targetBase > JUNCTION_SPEED) targetBase = JUNCTION_SPEED;
   if (targetBase < MIN_SPEED) targetBase = MIN_SPEED;
 
@@ -1461,7 +1549,8 @@ void runPID(unsigned long ms) {
 }
 
 // ---------- junction logic (only used if ENABLE_JUNCTION = true) ----------
-void startTurn(int dir, unsigned long ms) {
+void startTurn(int dir, unsigned long ms, int soft = 0) {
+  turnSoft = soft;
   mode = M_TURN;
   turnDir = dir;
   turnStart = ms;
@@ -1587,7 +1676,7 @@ void handlePID(unsigned long ms) {
       wideLoops = 0;
       currentBase = MIN_SPEED;
       markHard(1.0);
-      startTurn(pd, ms);
+      startTurn(pd, ms, 1);
       return;
     }
   }
@@ -1604,7 +1693,7 @@ void handlePID(unsigned long ms) {
       wideLoops = 0;
       currentBase = MIN_SPEED;
       markHard(1.0);
-      startTurn(branchDir, ms);
+      startTurn(branchDir, ms, 2);
       return;
     }
   }
@@ -1624,7 +1713,7 @@ void handlePID(unsigned long ms) {
       lastBarMs = 0;
       cornerBrakeUntil = (currentBase - MIN_SPEED >= CORNER_BRAKE_MIN_DROP) ? ms + CORNER_BRAKE_MS : 0;
       currentBase = MIN_SPEED;
-      startTurn(d, ms);
+      startTurn(d, ms, 1);
       return;
     }
 
@@ -1653,6 +1742,8 @@ void handlePID(unsigned long ms) {
     else cornerBrakeUntil = 0;
     return;
   }
+
+  if (forkNow) markHard(0.6);           // Y-fork: slow down and take the Priority side smoothly
 
   if (activeCount <= ARM_COUNT) armed = true;
 
@@ -1818,8 +1909,11 @@ void handleTurn(unsigned long ms) {
     }
   }
 
-  if (turnDir < 0) setMotors(-TURN_SPEED, TURN_SPEED);
-  else             setMotors(TURN_SPEED, -TURN_SPEED);
+  int inner = -TURN_SPEED;                              // hard pivot
+  if (turnSoft == 1)      inner = -TURN_SPEED / 2;      // soft corner turn (T-bar / T-end priority turn)
+  else if (turnSoft == 2) inner =  TURN_SPEED / 3;      // soft arc (priority branch)
+  if (turnDir < 0) setMotors(inner, TURN_SPEED);
+  else             setMotors(TURN_SPEED, inner);
 }
 
 void resetRunState() {
@@ -1843,6 +1937,8 @@ void resetRunState() {
   sbUntil = 0; sbCool = 0;
   gapK = 0; cornerBrakeUntil = 0; lastBarMs = 0;
   thickCand = 0; thickCnt = 0;
+  straightSince = 0; straightLastMs = 0;
+  turboOn = false; corrT = 0; lockSince = 0; forkNow = false; turnSoft = 0;
   setLineWidth(4);                       // normal line until a thick line is learned
 }
 
@@ -2136,6 +2232,8 @@ const Item pidItems[] = {
   IT_FLT("Err filter",   errF,     0.05f,  0.05f, 1,     2),
   IT_FLT("D filter",     dF,       0.05f,  0.05f, 1,     2),
   IT_INT("Err limit",    rawErrLim, 100,   500,   3500,  ""),
+  IT_FLT("Turbo Kp",     kpT,      0.002f, 0,     0.2f,  3),
+  IT_FLT("Turbo Kd",     kdT,      0.05f,  0,     5,     2),
 };
 
 const Item speedItems[] = {
