@@ -5,6 +5,16 @@
 //  Driver  : TB6612FNG        Sensor : 16ch analog MUX (SIG PA1, S0..S3 PA2..PA5)
 //  Display : SSD1306 128x64 I2C (PB8 SCL, PB9 SDA)   Buttons: UP/LEFT/OK/RIGHT/DOWN
 //
+//  *** NEW v7 (PRESET EDITOR) ***
+//   Menu "Presets" now has three sub-menus: SAFE >> / NORMAL >> / FAST >>.
+//   Open one and you SEE and EDIT the 7 values stored in that slot:
+//   Max / Base / Min speed, Kp, Kd, Turbo Kp, Turbo Kd.  (LEFT/RIGHT = 1 step,
+//   OK = big edit screen).  "Load now" in the sub-menu uses the slot right away.
+//   Edits are written to flash with the normal SAVE (the SAVE list shows them as
+//   "SAFE Max 200>210" etc.).  The old Load / Store rows are still in "Presets".
+//   Nothing else was changed.  Flash layout / SAVE_MAGIC are unchanged -> old saved
+//   data still loads.
+//
 //  *** NEW (STRAIGHT = MAX SPEED, TURN = MIN SPEED) ***
 //   - Straight line : if |smoothError| < STRAIGHT_ERR for STRAIGHT_MS (150 ms)
 //                     both wheels get MAX speed directly (no PID correction).
@@ -2259,10 +2269,13 @@ void runRobot() {
 //     OK on a number = big edit screen (LEFT/RIGHT = 1 step, UP/DOWN = 10 steps, OK = done)
 //     OK on ON/OFF, LEFT/RIGHT ... = flip to the next choice
 //     "< Back" (or LEFT on an action row) = back to the main menu
+//  Presets > SAFE / NORMAL / FAST = sub-menu with the 7 stored values of that slot
+//     (edit like any other number; "< Back" / LEFT on an action row = back to Presets)
 //  Header shows the group name and position (3/7), a scroll bar is on the right.
 enum ActId : uint8_t { ACT_NONE, ACT_RUN, ACT_CAL, ACT_VIEW, ACT_SAVE, ACT_BACK, ACT_MTEST, ACT_RESET, ACT_BAT, ACT_LAPS, ACT_REPORT,
                        ACT_LOAD0, ACT_LOAD1, ACT_LOAD2, ACT_STORE0, ACT_STORE1, ACT_STORE2 };
-enum GroupId : uint8_t { G_MAIN, G_PID, G_SPEED, G_TURN, G_SENS, G_SPEC, G_SYS, G_EXT, G_TURBO, G_PRE };
+enum GroupId : uint8_t { G_MAIN, G_PID, G_SPEED, G_TURN, G_SENS, G_SPEC, G_SYS, G_EXT, G_TURBO, G_PRE,
+                         G_PS0, G_PS1, G_PS2 };          // G_PS0..2 = SAFE / NORMAL / FAST editor
 
 
 const char *const offOn[2]    = {"OFF", "ON"};
@@ -2392,12 +2405,53 @@ const Item turboItems[] = {
 
 const Item preItems[] = {
   IT_ACT("< Back",       ACT_BACK),
+  IT_SUB("SAFE",         G_PS0),                // open: see / edit the SAFE values
+  IT_SUB("NORMAL",       G_PS1),                // open: see / edit the NORMAL values
+  IT_SUB("FAST",         G_PS2),                // open: see / edit the FAST values
   IT_ACT("Load SAFE",    ACT_LOAD0),
   IT_ACT("Load NORMAL",  ACT_LOAD1),
   IT_ACT("Load FAST",    ACT_LOAD2),
   IT_ACT("Store SAFE",   ACT_STORE0),
   IT_ACT("Store NORMAL", ACT_STORE1),
   IT_ACT("Store FAST",   ACT_STORE2),
+};
+
+// ---- preset editors: the 7 values stored in each slot (same ranges as the normal menus) ----
+// (names carry the slot so the SAVE list is clear: "SAFE Max 200>210")
+const Item ps0Items[] = {
+  IT_ACT("< Back",       ACT_BACK),
+  IT_INT("SAFE Max",     pre[0].maxS,  5,     60,  255, ""),
+  IT_INT("SAFE Base",    pre[0].baseS, 5,     40,  255, ""),
+  IT_INT("SAFE Min",     pre[0].minS,  5,     30,  255, ""),
+  IT_FLT("SAFE Kp",      pre[0].kp,    0.005f, 0,  1,     3),
+  IT_FLT("SAFE Kd",      pre[0].kd,    0.05f,  0,  5,     2),
+  IT_FLT("SAFE TKp",     pre[0].kpT,   0.002f, 0,  0.2f,  3),
+  IT_FLT("SAFE TKd",     pre[0].kdT,   0.05f,  0,  5,     2),
+  IT_ACT("Load now",     ACT_LOAD0),
+};
+
+const Item ps1Items[] = {
+  IT_ACT("< Back",       ACT_BACK),
+  IT_INT("NORM Max",     pre[1].maxS,  5,     60,  255, ""),
+  IT_INT("NORM Base",    pre[1].baseS, 5,     40,  255, ""),
+  IT_INT("NORM Min",     pre[1].minS,  5,     30,  255, ""),
+  IT_FLT("NORM Kp",      pre[1].kp,    0.005f, 0,  1,     3),
+  IT_FLT("NORM Kd",      pre[1].kd,    0.05f,  0,  5,     2),
+  IT_FLT("NORM TKp",     pre[1].kpT,   0.002f, 0,  0.2f,  3),
+  IT_FLT("NORM TKd",     pre[1].kdT,   0.05f,  0,  5,     2),
+  IT_ACT("Load now",     ACT_LOAD1),
+};
+
+const Item ps2Items[] = {
+  IT_ACT("< Back",       ACT_BACK),
+  IT_INT("FAST Max",     pre[2].maxS,  5,     60,  255, ""),
+  IT_INT("FAST Base",    pre[2].baseS, 5,     40,  255, ""),
+  IT_INT("FAST Min",     pre[2].minS,  5,     30,  255, ""),
+  IT_FLT("FAST Kp",      pre[2].kp,    0.005f, 0,  1,     3),
+  IT_FLT("FAST Kd",      pre[2].kd,    0.05f,  0,  5,     2),
+  IT_FLT("FAST TKp",     pre[2].kpT,   0.002f, 0,  0.2f,  3),
+  IT_FLT("FAST TKd",     pre[2].kdT,   0.05f,  0,  5,     2),
+  IT_ACT("Load now",     ACT_LOAD2),
 };
 
 struct Menu { const char *title; const Item *items; uint8_t count; };
@@ -2413,6 +2467,9 @@ const Menu menus[] = {                    // order = GroupId
   MENU_OF("EXTRAS",              extItems),
   MENU_OF("TURBO / LOCK",        turboItems),
   MENU_OF("PRESETS",             preItems),
+  MENU_OF("PRESET SAFE",         ps0Items),
+  MENU_OF("PRESET NORMAL",       ps1Items),
+  MENU_OF("PRESET FAST",         ps2Items),
 };
 const uint8_t MENU_COUNT = sizeof(menus) / sizeof(menus[0]);
 
@@ -2420,6 +2477,7 @@ int curMenu = 0;                         // 0 = main menu, else group
 int sel = 0;                             // cursor row in the current menu
 int menuTop = 0;                         // first visible row (scroll window)
 int mainSel = 0;                         // main-menu cursor, restored on Back
+int preSel = 1;                          // Presets-menu cursor, restored when leaving a preset editor
 
 // ---- value helpers ----
 bool isValue(const Item &it) { return it.kind >= K_F; }
@@ -2440,6 +2498,11 @@ void fixSpeeds() {
   if (cfg.maxSpd < cfg.base) cfg.maxSpd = cfg.base;
   if (cfg.tbExit < cfg.tbErr + 100) cfg.tbExit = cfg.tbErr + 100;               // exit must be above the straight limit
   if (cfg.minStart < cfg.baseEnd + 5) cfg.minStart = cfg.baseEnd + 5;           // Min start must be above Base end
+  for (uint8_t i = 0; i < 3; i++) {                                             // same rule for the 3 preset slots
+    Preset &p = cfg.pre[i];
+    if (p.minS > p.baseS) p.minS = p.baseS;
+    if (p.maxS < p.baseS) p.maxS = p.baseS;
+  }
 }
 
 void setVal(const Item &it, float v) {
@@ -2540,7 +2603,7 @@ void fmtVal(const Item &it, float v, char *out, size_t n) {
 }
 
 struct Change { uint8_t m; uint8_t i; };
-const int MAX_CHANGES = 64;
+const int MAX_CHANGES = 96;              // was 64: the 3 preset editors add 21 more values
 Change chg[MAX_CHANGES];
 int nChg = 0;
 
@@ -2893,7 +2956,8 @@ void storePreset(uint8_t i) {                // remember the current values in t
 
 // ---------------- Navigation ----------------
 void enterGroup(uint8_t g) {
-  mainSel = sel;
+  if (curMenu == G_PRE) preSel = sel;    // opening SAFE / NORMAL / FAST from the Presets menu
+  else                  mainSel = sel;
   curMenu = g;
   sel = 1;                               // first setting (row 0 = "< Back")
   menuTop = 0;
@@ -2903,6 +2967,16 @@ void backToMain() {
   curMenu = 0;
   sel = mainSel;
   menuTop = 0;
+}
+
+void goBack() {                          // preset editor -> Presets menu, any other group -> main menu
+  if (curMenu >= G_PS0) {
+    curMenu = G_PRE;
+    sel = preSel;
+    menuTop = 0;
+  } else {
+    backToMain();
+  }
 }
 
 void doAction(uint8_t id) {
@@ -2918,7 +2992,7 @@ void doAction(uint8_t id) {
     case ACT_CAL:   calibrateOnly();  break;                        // calibrate, then back to menu
     case ACT_VIEW:  viewSensors();    break;
     case ACT_SAVE:  saveWithNotice(); break;
-    case ACT_BACK:  waitRelease(BTN_OK); backToMain(); break;
+    case ACT_BACK:  waitRelease(BTN_OK); goBack(); break;
     case ACT_MTEST: motorTest();      break;
     case ACT_RESET: resetValues();    break;
     case ACT_BAT:   batteryScreen();  break;
@@ -3028,7 +3102,7 @@ void loop() {
     dirty = true;
   } else if (ev[B_LEFT]) {
     if (isValue(it))       stepItem(it, -1);          // value -
-    else if (curMenu != 0) backToMain();              // LEFT on an action row = back
+    else if (curMenu != 0) goBack();                  // LEFT on an action row = back
     dirty = true;
   } else if (ev[B_OK]) {
     if (it.kind == K_SUB)      { waitRelease(BTN_OK); enterGroup(it.id); resyncButtons(); }
