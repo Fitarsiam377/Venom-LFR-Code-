@@ -14,6 +14,9 @@
 //      but readLine() had already forgotten it (reference = 0, line lock off).
 //   3) Dead code removed (junction stack, brake pulse, unused variables).
 //   4) Duplicate screens / preset editors merged.
+//
+//  SPEED TRACK edit: SPEED_TRACK = 1, and the WHITE ZONE (inverted line) logic
+//  stays active even in SPEED_TRACK mode (menu: Gap/T/Zone > White zone).
 // =====================================================================
 #include <Arduino.h>
 #include <Wire.h>
@@ -63,8 +66,8 @@
 #define FIND_SPEED  CAL_SPEED
 #define WIDE_SUM      7000
 #define RUN_AUTO_FIX_INVERT 1
-// 1 = pure speed track (no junction / loop / branch / white zone logic)
-#define SPEED_TRACK 0
+// 1 = pure speed track (no junction / loop / branch logic; white zone stays active)
+#define SPEED_TRACK 1
 const unsigned long SPEED_GAP_MS = 60;   // line lost while centred: go on this long, then search
 // IGNORE (jmode 0): T / + bars never steer the robot. Inside a loop they are taken like a branch.
 #define IGNORE_T_JUNCTION   (SPEED_TRACK || (cfg.jmode == 0 && !loopMode))
@@ -1144,9 +1147,10 @@ void readLine() {
   bool haveRef = prevFound || (lastSeenMs != 0 && millis() - lastSeenMs < LOST_DEBOUNCE_MS);
 
   // ---- INVERTED ZONE: white line on black background ----
+  // (active also in SPEED_TRACK mode; switch it in the menu: Gap/T/Zone > White zone)
   {
     int ga = -1, gb = -1;
-    if (!SPEED_TRACK && cfg.invOn && count >= INV_MIN_BLACK && count < NUM_SENSORS) {
+    if (cfg.invOn && count >= INV_MIN_BLACK && count < NUM_SENSORS) {
       float iref = haveRef ? error : 0.0;
       float bestD = 1e9;
       int i = 0;
