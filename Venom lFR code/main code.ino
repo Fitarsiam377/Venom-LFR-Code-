@@ -1,5 +1,5 @@
 // =====================================================================
-//  Venom LFR  -  CONTEST build (v11)
+//  Venom LFR  -  CONTEST build (v13)
 //  STM32F401 Black Pill | TB6612FNG | 16ch analog MUX | SSD1306 | 5 buttons
 //
 //  Based on v10. Settings layout and SAVE_MAGIC are UNCHANGED, so the saved
@@ -63,13 +63,16 @@
 #define FIND_SPEED  CAL_SPEED
 #define WIDE_SUM      7000
 #define RUN_AUTO_FIX_INVERT 1
+// 1 = pure speed track (no junction / loop / branch / white zone logic)
+#define SPEED_TRACK 0
+const unsigned long SPEED_GAP_MS = 60;   // line lost while centred: go on this long, then search
 // IGNORE (jmode 0): T / + bars never steer the robot. Inside a loop they are taken like a branch.
-#define IGNORE_T_JUNCTION   (cfg.jmode == 0 && !loopMode)
+#define IGNORE_T_JUNCTION   (SPEED_TRACK || (cfg.jmode == 0 && !loopMode))
 #define SUBSENSOR_INTERP    1
 #define NOISE_FILTER        1
 
 // ---- LOOP PASS ----
-#define LOOP_ENABLE         1                // 0 = loop system completely off
+#define LOOP_ENABLE         (!SPEED_TRACK)                // 0 = loop system completely off
 const float LOOP_DEG_PER_PWM_S = 3.4f;       // heading estimate: degrees per second for 1 PWM wheel difference
                                              //  = (Vmax_mm_s / 255) / wheelbase_mm * 57.3   (Vmax = speed at PWM 255)
                                              //  loop never detected -> raise it, false detections -> lower it
@@ -273,12 +276,12 @@ const unsigned long CHECK_RAMP_MS = 400;
 #define STOP_AT_END (cfg.stopEnd != 0)
 #define FINISH_COUNT ((int)cfg.finishCnt)
 #define FINISH_MS ((unsigned long)cfg.finishMs)
-const unsigned long ALL_BLACK_MS = 30;          // all 16 sensors black (after armed) = stop
+const unsigned long ALL_BLACK_MS = 80;          // all 16 sensors black (after armed) = stop
 
 // side branch
 const int BRANCH_CONFIRM = 3;
 const unsigned long BRANCH_PENDING_MAX_MS = 700;
-const bool BRANCH_IN_IGNORE = true;             // Priority-side branch is taken also in IGNORE mode
+const bool BRANCH_IN_IGNORE = true;              // Priority-side branch is taken also in IGNORE mode
 
 // inverted zone (white line on black)
 #define INV_MIN_BLACK ((int)cfg.invMinBlack)
@@ -423,7 +426,9 @@ uint16_t loopsPassed = 0;
 bool  sideNow = false;                   // set by readLine: a side line is under the sensors
 int   sideDir = 0;                       // ... on this side (-1 left / +1 right)
 
-int prioDir() {                          // -1 left, +1 right, 0 center
+int prioDir() {
+  if (SPEED_TRACK) return 0;
+                           // -1 left, +1 right, 0 center
   int base = 0;
   if (cfg.priority == PRIO_LEFT)  base = -1;
   if (cfg.priority == PRIO_RIGHT) base = 1;
@@ -1141,7 +1146,7 @@ void readLine() {
   // ---- INVERTED ZONE: white line on black background ----
   {
     int ga = -1, gb = -1;
-    if (cfg.invOn && count >= INV_MIN_BLACK && count < NUM_SENSORS) {
+    if (!SPEED_TRACK && cfg.invOn && count >= INV_MIN_BLACK && count < NUM_SENSORS) {
       float iref = haveRef ? error : 0.0;
       float bestD = 1e9;
       int i = 0;
@@ -1460,14 +1465,19 @@ void runPID(unsigned long ms) {
 
   // ---- TURBO: straight line = MAX speed with gentle PD ----
   // starts after STRAIGHT_MS of straight line, stops only above TURBO_EXIT_ERR (hysteresis)
-  if (ms - straightLastMs > 60) { straightSince = 0; turboOn = false; corrT = 0; }   // PID was paused
+  if (ms - straightLastMs > 60) {
+    straightSince = 0; turboOn = false; corrT = 0;
+    for (uint8_t i = 0; i < 5; i++) eHist[i] = smoothError;
+    derivT = 0;
+  }   // PID was paused
   straightLastMs = ms;
   float aErr = fabsf(smoothError);
   if (!cfg.tbOn) {
     turboOn = false;
     straightSince = 0;
   } else if (turboOn) {
-    if (aErr > TURBO_EXIT_ERR || hardness > TURBO_HARD_OUT ||
+    if (fabsf(error) > 1600.0f || fabsf(smoothError + derivT * 8.0f) > TURBO_EXIT_ERR ||
+        aErr > TURBO_EXIT_ERR || hardness > TURBO_HARD_OUT ||
         (lockSince != 0 && ms - lockSince >= LOCK_TURBO_OUT_MS)) { turboOn = false; straightSince = 0; }
   } else if (aErr < STRAIGHT_ERR && hardness < TURBO_HARD_IN) {
     if (straightSince == 0) straightSince = ms;
@@ -1505,7 +1515,8 @@ void runPID(unsigned long ms) {
     if (fabsf(pT) <= (float)cfg.tbDead) pT = 0;
     else pT -= (pT > 0 ? (float)cfg.tbDead : -(float)cfg.tbDead);
 
-    float rawT = kpt * pT + cfg.kdT * derivT;
+    float boost = 1.0f + fminf(fabsf(smoothError) / 1000.0f, 1.0f);   // soft near centre, firm far out
+    float rawT = kpt * boost * pT + cfg.kdT * derivT;
     rawT = constrain(rawT, -90.0f, 90.0f);
     corrT = 0.5f * rawT + 0.5f * corrT;
     currentBase = tmax;
@@ -1527,8 +1538,10 @@ void runPID(unsigned long ms) {
     if (k > 1) k = 1;
     int inner = (int)(SHARP_INNER * (1.0 - k));
 
-    if (smoothError < 0) setMotors(inner, SHARP_OUTER);
-    else                 setMotors(SHARP_OUTER, inner);
+    bool fast = currentBase > BASE_SPEED;     // still fast: brake with inner wheel at once
+    if (fast) inner = SHARP_INNER;
+    if (smoothError < 0) setMotors(inner, SHARP_OUTER, !fast);
+    else                 setMotors(SHARP_OUTER, inner, !fast);
     return;
   }
 
@@ -1640,7 +1653,7 @@ void handlePID(unsigned long ms) {
     markHard(1.0);
 
     // T-END (IGNORE mode): line ended right after a T bar -> turn
-    if (IGNORE_T_JUNCTION && armed && lastBarMs != 0 && ms - lastBarMs < BAR_END_MS) {
+    if (!SPEED_TRACK && IGNORE_T_JUNCTION && armed && lastBarMs != 0 && ms - lastBarMs < BAR_END_MS) {
       int d = prioDir();
       if (d == 0) d = (lastDirection != 0) ? lastDirection : 1;
       lastBarMs = 0;
@@ -1668,6 +1681,11 @@ void handlePID(unsigned long ms) {
     bool sideExit = (fabsf(error) >= 800.0f && error * lockVel > 0 && fabsf(lockVel) >= 40.0f);
     bool cornerNow = cornerHint || sideExit || fabsf(error) >= GAP_STRAIGHT_ERR ||
                      (inCurve && fabsf(error) >= CORNER_ERR);
+    turboOn = false; straightSince = 0;
+    if (SPEED_TRACK && !cornerHint && fabsf(error) >= 500.0f) {
+      cornerNow = true;
+      lastDirection = (error < 0) ? -1 : 1;
+    }
     mode = cornerNow ? M_CORNER : M_GAP;
     if (cornerNow && currentBase - MIN_SPEED >= CORNER_BRAKE_MIN_DROP) cornerBrakeUntil = ms + CORNER_BRAKE_MS;
     else cornerBrakeUntil = 0;
@@ -1713,9 +1731,13 @@ void handlePID(unsigned long ms) {
 void handleGap(unsigned long ms) {
   if (lineFound) { mode = M_PID; markHard(0.6); return; }
 
-  if (ms - lostSince < GAP_MS) {
+  if (ms - lostSince < (SPEED_TRACK ? SPEED_GAP_MS : GAP_MS)) {
     setMotors((int)(GAP_SPEED * (1.0f + gapK)), (int)(GAP_SPEED * (1.0f - gapK)));
     currentBase = GAP_SPEED;
+  } else if (SPEED_TRACK) {
+    mode = M_CORNER;
+    lostSince = ms;
+    cornerBrakeUntil = ms + CORNER_BRAKE_MS;
   } else {
     mode = M_BACK;
     backStart = ms;
@@ -2087,7 +2109,7 @@ void runRobot() {
     }
 
     // OLED redraw blocks the loop ~20 ms: only when calm, never in turbo
-    if (cfg.liveTimer && !timerFrozen && ms - lastTimerDraw >= RUN_DISPLAY_MS &&
+    if (!SPEED_TRACK && cfg.liveTimer && !timerFrozen && ms - lastTimerDraw >= RUN_DISPLAY_MS &&
         mode == M_PID && !turboOn && !loopMode && hardness < 0.15f && fabsf(smoothError) < CURVE_START) {
       lastTimerDraw = ms;
       drawTimer(ms - runStartMs - pausedTotal, false);
