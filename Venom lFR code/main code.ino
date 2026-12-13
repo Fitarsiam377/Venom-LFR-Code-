@@ -1,22 +1,41 @@
 // =====================================================================
-//  Venom LFR  -  CONTEST build (v13)
+//  Venom LFR  -  CONTEST build (v14d, speed track, NO dead code)
 //  STM32F401 Black Pill | TB6612FNG | 16ch analog MUX | SSD1306 | 5 buttons
 //
-//  Based on v10. Settings layout and SAVE_MAGIC are UNCHANGED, so the saved
+//  Based on v14c. Settings layout and SAVE_MAGIC are UNCHANGED, so the saved
 //  calibration and saved values stay valid.
 //
-//  v11:
-//   1) LOOP PASS system: robot estimates its own heading from the wheel command.
-//      A full circle (LOOP_DEG) = loop. Side lines seen on the way are remembered with
-//      their heading. On the next lap the remembered side line is taken (exit),
-//      otherwise Priority side, otherwise the OUTER side of the circle.
-//   2) Bug fix: a short sensor dropout kept the old line position for the debounce,
-//      but readLine() had already forgotten it (reference = 0, line lock off).
-//   3) Dead code removed (junction stack, brake pulse, unused variables).
-//   4) Duplicate screens / preset editors merged.
+//  v14d (everything works, SPEED_TRACK stays 1):
+//   - SPEED_TRACK no longer switches features off. It only marks the speed-track tuning:
+//       * a crossing bar never slows the robot (strict T ignore, no forkNow)
+//       * CENTER priority keeps full speed through a junction
+//       * line lost far off-centre = corner (SPEED_CORNER_ERR)
+//   - LOOP PASS system is always active (heading estimate, remembered side lines, loop exit).
+//   - T/branch menu item works again: IGNORE = bars never steer, TAKE = bars are taken by Priority
+//     (and barPending / T-END logic is reachable). Inside a loop bars are always taken.
+//   - Live timer menu item works again (OLED redraw only on calm straights, never in turbo).
+//   - BACK-TRACK is reachable: a gap that ends without finding the line goes
+//       * to a CORNER turn if the robot already knows a direction and the gap did not start at a junction
+//       * to BACK-TRACK (reverse to the old line, then sweep) after a junction, or when no direction is known yet
+//   - Removed unused code: manual calibration, switch macros that were always 1,
+//     unused constants (M_LEFT, M_RIGHT, BRANCH_IN_IGNORE, LOOP_ENABLE).
 //
-//  SPEED TRACK edit: SPEED_TRACK = 1, and the WHITE ZONE (inverted line) logic
-//  stays active even in SPEED_TRACK mode (menu: Gap/T/Zone > White zone).
+//  v14c (resume after line lost):
+//   - After the robot gave up and stopped (LINE LOST), it starts again by itself as soon as it is put
+//     on the line anywhere under the sensors, after a short steady check.
+//   - ALL-BLACK auto stop works only in normal line following (M_PID).
+//
+//  v14b (crossing bars):
+//   - A bar / + crossing the line is ignored: the robot keeps the line AND its speed.
+//   - White-zone detection ignores 1-sensor white notches inside a wide black bar.
+//   - The finish-pattern slow-down starts only after FINISH_SLOW_MS.
+//
+//  v14 (contest):
+//   - Defaults: Base 180 / Min 150 / Max 255, Priority CENTER, T/branch IGNORE, Live timer OFF.
+//   - Saved values are sanity-checked at load (Min <= Base <= Max).
+//
+//  v11:
+//   - LOOP PASS system: robot estimates its own heading from the wheel command.
 // =====================================================================
 #include <Arduino.h>
 #include <Wire.h>
@@ -56,26 +75,19 @@
 #define MOTOR_A_DIR       (cfg.flipA ? -1 : 1)   // A = LEFT
 #define MOTOR_B_DIR       (cfg.flipB ? -1 : 1)   // B = RIGHT
 
-#define AUTO_CALIBRATE   1
-#define AUTO_CAL_ON_RUN  0      // 0 = RUN starts directly if already calibrated
-#define AUTO_POLARITY    1
 #define CAL_SPEED       cfg.calSpd
 #define CAL_MIN_MS    2200
 #define CAL_MAX_MS    6000
 #define FIND_MS       4000
 #define FIND_SPEED  CAL_SPEED
 #define WIDE_SUM      7000
-#define RUN_AUTO_FIX_INVERT 1
-// 1 = pure speed track (no junction / loop / branch logic; white zone stays active)
+// speed-track tuning profile (see header). All features stay active.
 #define SPEED_TRACK 1
-const unsigned long SPEED_GAP_MS = 60;   // line lost while centred: go on this long, then search
-// IGNORE (jmode 0): T / + bars never steer the robot. Inside a loop they are taken like a branch.
-#define IGNORE_T_JUNCTION   (SPEED_TRACK || (cfg.jmode == 0 && !loopMode))
-#define SUBSENSOR_INTERP    1
-#define NOISE_FILTER        1
+const float SPEED_CORNER_ERR = 1200.0f;  // lost this far off-centre = corner (was 500: glare on a straight made it turn back)
+// IGNORE (jmode 0): T / + bars never steer the robot. TAKE (jmode 1) and inside a loop they are taken like a branch.
+#define IGNORE_T_JUNCTION   (cfg.jmode == 0 && !loopMode)
 
 // ---- LOOP PASS ----
-#define LOOP_ENABLE         (!SPEED_TRACK)                // 0 = loop system completely off
 const float LOOP_DEG_PER_PWM_S = 3.4f;       // heading estimate: degrees per second for 1 PWM wheel difference
                                              //  = (Vmax_mm_s / 255) / wheelbase_mm * 57.3   (Vmax = speed at PWM 255)
                                              //  loop never detected -> raise it, false detections -> lower it
@@ -92,7 +104,7 @@ const uint8_t LOOP_MAX_EV    = 6;
 
 // ---- junction priority ----
 enum Priority : uint8_t { PRIO_CENTER = 0, PRIO_LEFT = 1, PRIO_RIGHT = 2 };
-#define DEFAULT_PRIORITY  PRIO_RIGHT
+#define DEFAULT_PRIORITY  PRIO_CENTER
 const char *prioNames[3] = {"CENTER", "LEFT", "RIGHT"};
 
 struct Preset {
@@ -105,9 +117,9 @@ struct Settings {
   float kp = 0.030f;
   float ki = 0.000f;
   float kd = 0.55f;
-  int   base = 160;
+  int   base = 180;
   int   maxSpd = 255;
-  int   minSpd = 120;
+  int   minSpd = 150;
   bool  invert = false;
   bool  reverse = false;
   uint8_t priority = DEFAULT_PRIORITY;
@@ -138,7 +150,7 @@ struct Settings {
   uint8_t  flipB      = 0;
   int      calSpd     = 90;
   uint8_t  startDelay = 0;
-  uint8_t  liveTimer  = 1;
+  uint8_t  liveTimer  = 0;
 
   uint8_t  sbOn     = 0;
   int      sbPwr    = 100;
@@ -169,7 +181,7 @@ struct Settings {
 
   Preset   pre[3] = {
     {200, 140, 100, 0.030f, 0.50f, 0.014f, 0.80f},
-    {230, 160, 115, 0.030f, 0.55f, 0.016f, 0.90f},
+    {255, 180, 150, 0.030f, 0.55f, 0.016f, 0.90f},
     {255, 170, 120, 0.030f, 0.55f, 0.016f, 0.95f}
   };
 
@@ -235,6 +247,7 @@ const unsigned long STUB_CORNER_MS = 100;
 #define ERR_FILTER (cfg.errF)
 #define D_FILTER (cfg.dF)
 const float CORR_FILTER   = 0.50;
+const float CENTER_P      = 0.30f;   // gentle P inside the deadband (holds the line centred). 0 = old behaviour
 #define DEADBAND ((float)cfg.deadband)
 #define RAW_ERR_LIMIT ((float)cfg.rawErrLim)
 #define ACCEL_STEP (cfg.accel)
@@ -279,16 +292,18 @@ const unsigned long CHECK_RAMP_MS = 400;
 #define STOP_AT_END (cfg.stopEnd != 0)
 #define FINISH_COUNT ((int)cfg.finishCnt)
 #define FINISH_MS ((unsigned long)cfg.finishMs)
+const unsigned long FINISH_SLOW_MS = 40;         // finish pattern must last this long before the robot slows down (a crossing bar is shorter)
+const unsigned long RESUME_STABLE_MS = 80;       // stopped after LINE LOST: line must be seen this long (steady) before the robot drives again
 const unsigned long ALL_BLACK_MS = 80;          // all 16 sensors black (after armed) = stop
 
 // side branch
-const int BRANCH_CONFIRM = 3;
+const int BRANCH_CONFIRM = 2;
 const unsigned long BRANCH_PENDING_MAX_MS = 700;
-const bool BRANCH_IN_IGNORE = true;              // Priority-side branch is taken also in IGNORE mode
 
 // inverted zone (white line on black)
 #define INV_MIN_BLACK ((int)cfg.invMinBlack)
 const int INV_GAP_MAX   = 5;
+const int INV_GAP_MIN   = 2;                 // a white line is >= 2 sensors wide; a 1-sensor white notch inside a bar is NOT a white line
 const int INV_SIDE_MIN  = 3;
 const int INV_CONFIRM   = 2;
 #define INV_HOLD_MS ((unsigned long)cfg.invHold)
@@ -324,8 +339,6 @@ const unsigned long LOOP_US = 3000;
 const unsigned long RUN_DISPLAY_MS = 400;
 
 const uint16_t M_EDGES  = 0x8001;
-const uint16_t M_LEFT   = 0x000F;
-const uint16_t M_RIGHT  = 0xF000;
 const uint16_t M_CENTER = 0x03C0;
 int ARM_COUNT           = 6;
 int CENTER_MAX_CNT      = 8;
@@ -398,6 +411,7 @@ uint16_t awHitsRun = 0;
 unsigned long backStart = 0;
 unsigned long backFoundMs = 0;
 unsigned long lastSeenMs = 0;
+unsigned long resumeSince = 0;           // stopped-after-lost: time since a steady line was first seen
 uint8_t backTurn = 0;                    // 0 normal, 1 back-track first sweep, 2 opposite sweep
 
 // ---------------- Sensors ----------------
@@ -430,12 +444,11 @@ bool  sideNow = false;                   // set by readLine: a side line is unde
 int   sideDir = 0;                       // ... on this side (-1 left / +1 right)
 
 int prioDir() {
-  if (SPEED_TRACK) return 0;
                            // -1 left, +1 right, 0 center
   int base = 0;
   if (cfg.priority == PRIO_LEFT)  base = -1;
   if (cfg.priority == PRIO_RIGHT) base = 1;
-  if (LOOP_ENABLE && loopMode) {
+  if (loopMode) {
     float m = loopSgn * loopAcc;
     for (uint8_t i = 0; i < lEvN; i++) {
       float mi = loopSgn * lEv[i].acc;
@@ -456,7 +469,6 @@ void loopDone(unsigned long ms) {
 }
 
 void loopUpdate(unsigned long ms) {
-  if (!LOOP_ENABLE) return;
   static unsigned long lastMs = 0;
   unsigned long dt = ms - lastMs;
   lastMs = ms;
@@ -810,6 +822,8 @@ bool saveAll() {
 #endif
 }
 
+void fixSpeeds();        // defined in the menu section
+
 bool loadAll() {
 #if USE_FLASH_SAVE
   if (!flashLocate()) return false;
@@ -818,8 +832,9 @@ bool loadAll() {
   if (d.magic != SAVE_MAGIC || d.crc != calcCrc(d)) return false;
   cfg = d.cfg;
   if (cfg.priority > PRIO_RIGHT) cfg.priority = DEFAULT_PRIORITY;
-  if (cfg.gapMs < 50 || cfg.gapMs > 1000) cfg.gapMs = 300;
+  if (cfg.gapMs > 1000) cfg.gapMs = 300;
   if (cfg.jmode > 1) cfg.jmode = 0;
+  if (cfg.liveTimer > 1) cfg.liveTimer = 0;
   if (cfg.batCells < 1 || cfg.batCells > 4) cfg.batCells = 2;
   if (!(cfg.batRatio >= 1.0f && cfg.batRatio <= 10.0f)) cfg.batRatio = 3.00f;
   if (cfg.rawErrLim < 500 || cfg.rawErrLim > 3500) cfg.rawErrLim = 2000;
@@ -840,6 +855,10 @@ bool loadAll() {
   if (cfg.awOn > 1) cfg.awOn = 1;
   if (cfg.awCut < 0 || cfg.awCut > 120) cfg.awCut = 40;
   if (cfg.awHold < 100 || cfg.awHold > 2000) cfg.awHold = 600;
+  if (cfg.base < 40 || cfg.base > 255) cfg.base = 180;
+  if (cfg.minSpd < 30 || cfg.minSpd > 255) cfg.minSpd = 150;
+  if (cfg.maxSpd < 60 || cfg.maxSpd > 255) cfg.maxSpd = 255;
+  fixSpeeds();                                       // Min <= Base <= Max
   memcpy(minV, d.minV, sizeof(minV));
   memcpy(maxV, d.maxV, sizeof(maxV));
   calibrated = d.calibrated;
@@ -849,45 +868,6 @@ bool loadAll() {
 #else
   return false;
 #endif
-}
-
-// ---------------- Calibration ----------------
-void calibrateManual() {
-  for (uint8_t i = 0; i < NUM_SENSORS; i++) { minV[i] = 4095; maxV[i] = 0; }
-  message("CALIBRATE", "Sweep over line", 0);
-  oled.setCursor(0, 40); oled.print("OK = finish"); oled.display();
-  waitRelease(BTN_OK);
-
-  uint32_t lastDraw = 0;
-  while (digitalRead(BTN_OK)) {
-    readSensors();
-    for (uint8_t i = 0; i < NUM_SENSORS; i++) {
-      if (raw[i] < minV[i]) minV[i] = raw[i];
-      if (raw[i] > maxV[i]) maxV[i] = raw[i];
-    }
-    if (millis() - lastDraw > 200) {
-      lastDraw = millis();
-      uint8_t good = 0;
-      for (uint8_t i = 0; i < NUM_SENSORS; i++)
-        if (maxV[i] > minV[i] && (maxV[i] - minV[i]) >= 200) good++;
-      oled.clearDisplay();
-      oled.setCursor(0, 0);  oled.print("Sweep sensor...");
-      oled.setCursor(0, 20); oled.print("Good sensors: ");
-      oled.print(good); oled.print("/"); oled.print(NUM_SENSORS);
-      oled.setCursor(0, 48); oled.print("OK = finish");
-      oled.display();
-    }
-  }
-  waitRelease(BTN_OK);
-
-  uint8_t bad = 0;
-  for (uint8_t i = 0; i < NUM_SENSORS; i++)
-    if (maxV[i] < minV[i] || (maxV[i] - minV[i]) < 200) bad++;
-  calibrated = (bad < NUM_SENSORS / 2);
-  if (calibrated) calDirty = true;
-  if (bad == 0)        message("Calibration OK", "Save it in menu", 1000);
-  else if (calibrated) { char b[24]; snprintf(b, sizeof(b), "%u weak sensors", bad); message("Calibration weak", b, 1500); }
-  else                 message("Calibration FAIL", "Try again", 1500);
 }
 
 // ---------------- AUTO calibration (robot spins by itself) ----------------
@@ -963,10 +943,7 @@ bool autoCalibrate() {
   if (!calibrated) { message("Calibration FAIL", "Check line / sensors", 1500); return false; }
   calDirty = true;
 
-  polUnsure = false;
-#if AUTO_POLARITY
   detectPolarity();
-#endif
   return true;
 }
 
@@ -998,12 +975,7 @@ void resetCalibration() {
 
 // runs the calibration and draws the result screen (last two lines = lastA / lastB)
 bool calibrateShow(const char *lastA, const char *lastB) {
-#if AUTO_CALIBRATE
   if (!autoCalibrate()) return false;
-#else
-  calibrateManual();
-  if (!calibrated) return false;
-#endif
 
   uint8_t weak = 0;
   for (uint8_t i = 0; i < NUM_SENSORS; i++)
@@ -1020,7 +992,7 @@ bool calibrateShow(const char *lastA, const char *lastB) {
   if (polUnsure) oled.print("Line? check Invert");
   else {
     char b[24];
-    snprintf(b, sizeof(b), "Invert %s%s", cfg.invert ? "ON" : "OFF", AUTO_POLARITY ? " (auto)" : "");
+    snprintf(b, sizeof(b), "Invert %s (auto)", cfg.invert ? "ON" : "OFF");
     oled.print(b);
   }
   oled.setCursor(0, 32); oled.print(saved ? "Saved to flash" : "SAVE FAILED");
@@ -1086,7 +1058,6 @@ bool findLine() {
   float e = 0;
   readSensors();
   LineState st = getError(e);
-#if RUN_AUTO_FIX_INVERT
   if (looksWrong(st)) {
     cfg.invert = !cfg.invert;
     readSensors();
@@ -1095,7 +1066,6 @@ bool findLine() {
     if (st2 == LINE_OK && !looksWrong(st2)) st = st2;
     else cfg.invert = !cfg.invert;
   }
-#endif
   if (st != LINE_LOST) return true;
 
   message("FINDING LINE", "Spinning...", 0);
@@ -1120,6 +1090,28 @@ bool findLine() {
 //  Line logic
 // =====================================================================
 
+// ---------- JUNCTION LOCK (Y / diamond / side branches): follow the menu Priority ----------
+const int   JCT_CONFIRM       = 2;                 // loops a junction must be seen
+const unsigned long JCT_HOLD_MS = 80;              // stay locked this long after it was last seen
+const float JCT_WINDOW        = STEP * 2.6f;       // CENTER: black farther than this from the line is ignored
+const float JCT_STEP_CENTER   = 90.0f;             // CENTER: max line position change per loop
+const float JCT_STEP_SIDE     = 220.0f;            // LEFT / RIGHT: max change per loop
+int jctCnt = 0;
+unsigned long jctUntil = 0;
+// memory of the last junction: used when the line ends right after it (T / Y end)
+const unsigned long JCT_MEMORY_MS   = 250;
+const unsigned long JCT_STRAIGHT_MS = 150;         // CENTER: go at least this long straight before searching
+unsigned long jctSeenMs = 0, prioSeenMs = 0;
+int  jctExtra = 0;                                 // extra path seen only on this side (-1 left / +1 right)
+bool gapFromJct = false;
+// STRICT T IGNORE: if the line goes on straight ahead, bars / side roads / illusions are ignored
+const unsigned long TG_MAX_MS = 150;               // longer than this = a curve, not a bar
+float tgHeading = 0, tgWidth = 0;                  // line position / width before the junction
+bool  tgValid = false, tgBlocked = false;
+unsigned long tgUntil = 0, tgStart = 0;
+unsigned long barSeenMs = 0;                       // used if the line ends right after a bar (L corner / T end)
+int   barSide = 0;
+
 // ---------- sensor -> digital mask + stub / crossing rejection ----------
 void readLine() {
   readSensors();
@@ -1135,7 +1127,6 @@ void readLine() {
     if (v >= BLACK_THRESH) { m |= (1u << i); count++; }
   }
 
-#if NOISE_FILTER
   // isolated 1-sensor black spots are removed when a wider line is visible (edge sensors are kept)
   if (count >= 2) {
     bool wider = false;
@@ -1154,7 +1145,6 @@ void readLine() {
       }
     }
   }
-#endif
 
   activeCount = count;
   mask = m;
@@ -1175,8 +1165,7 @@ void readLine() {
   // old line position stays valid through a short dropout (see LOST_DEBOUNCE_MS in handlePID)
   bool haveRef = prevFound || (lastSeenMs != 0 && millis() - lastSeenMs < LOST_DEBOUNCE_MS);
 
-  // ---- INVERTED ZONE: white line on black background ----
-  // (active also in SPEED_TRACK mode; switch it in the menu: Gap/T/Zone > White zone)
+  // ---- INVERTED ZONE: white line on black background (menu: Gap/T/Zone > White zone) ----
   {
     int ga = -1, gb = -1;
     if (cfg.invOn && count >= INV_MIN_BLACK && count < NUM_SENSORS) {
@@ -1188,7 +1177,7 @@ void readLine() {
           int a = i;
           while (i < NUM_SENSORS && !(m & (1u << i))) i++;
           int b = i - 1;
-          if (a > 0 && b < NUM_SENSORS - 1 && (b - a + 1) <= INV_GAP_MAX) {
+          if (a > 0 && b < NUM_SENSORS - 1 && (b - a + 1) >= INV_GAP_MIN && (b - a + 1) <= INV_GAP_MAX) {
             int lr = 0; for (int k = a - 1; k >= 0 && (m & (1u << k)); k--) lr++;
             int rr = 0; for (int k = b + 1; k < NUM_SENSORS && (m & (1u << k)); k++) rr++;
             if (lr >= INV_SIDE_MIN && rr >= INV_SIDE_MIN) {
@@ -1300,7 +1289,6 @@ void readLine() {
 
     if (w <= LINE_W_MAX) {
       c = (pa + pb) / 2.0;
-#if SUBSENSOR_INTERP
       {                                             // analog centroid -> continuous error
         int lo = (bestA > 0) ? bestA - 1 : 0;
         int hi = (bestB < NUM_SENSORS - 1) ? bestB + 1 : NUM_SENSORS - 1;
@@ -1314,7 +1302,6 @@ void readLine() {
         }
         if (sw > 0) c = sx / sw;
       }
-#endif
     } else if (w >= WIDE_FULL) {
       c = ref;                                      // finish square / full bar: hold
       stubWide = true;
@@ -1377,6 +1364,112 @@ void readLine() {
       lockVel = 0;
     }
 
+    // ---- JUNCTION LOCK ----
+    if (haveRef && armed && mode == M_PID) {
+      unsigned long nm = millis();
+      int realBlobs = 0;
+      for (int k = 0; k < nB; k++) if (bB[k] > bA[k]) realBlobs++;
+      if (maxRun > LINE_W_MAX || realBlobs >= 2) {
+        if (jctCnt < JCT_CONFIRM) jctCnt++;
+        if (jctCnt >= JCT_CONFIRM) {
+          jctUntil = nm + JCT_HOLD_MS;
+          jctSeenMs = nm;
+          bool xl = false, xr = false;
+          for (int k = 0; k < NUM_SENSORS; k++) {
+            if (!(m & (1u << k))) continue;
+            if (weights[k] < ref - JCT_WINDOW) xl = true;
+            if (weights[k] > ref + JCT_WINDOW) xr = true;
+          }
+          if (xl != xr) jctExtra = xl ? -1 : 1;
+          if ((cfg.priority == PRIO_LEFT && xl) || (cfg.priority == PRIO_RIGHT && xr)) prioSeenMs = nm;
+        }
+      } else {
+        jctCnt = 0;
+      }
+
+      if (nm < jctUntil && activeCount < FINISH_COUNT) {
+        int side = (cfg.priority == PRIO_LEFT) ? -1 : ((cfg.priority == PRIO_RIGHT) ? 1 : 0);
+        bool onSide = false;                        // is there really a path on the priority side?
+        for (int k = 0; k < NUM_SENSORS; k++)
+          if ((m & (1u << k)) && side * (weights[k] - ref) > JCT_WINDOW) onSide = true;
+
+        int from = 0, to = NUM_SENSORS - 1;
+        bool useWindow = (side == 0) || (branchEdge == side);   // steep side branch: hold, the branch turn takes it
+        if (!useWindow) {                                       // shallow fork: follow the outer path
+          if (side < 0) { while (from < NUM_SENSORS - 1 && !(m & (1u << from))) from++; to = min(from + LINE_W - 1, NUM_SENSORS - 1); }
+          else          { while (to > 0 && !(m & (1u << to))) to--; from = max(to - LINE_W + 1, 0); }
+        }
+        float sw = 0, sx = 0;
+        for (int k = from; k <= to; k++) {
+          if (!(m & (1u << k))) continue;
+          if (useWindow && fabsf(weights[k] - ref) > JCT_WINDOW) continue;
+          float vv = (float)nval[k] - (float)bg;
+          if (vv < 1) vv = 1;
+          sw += vv;
+          sx += vv * weights[k];
+        }
+        float target = (sw > 0) ? sx / sw : ref;
+        float step = (side == 0) ? JCT_STEP_CENTER : JCT_STEP_SIDE;
+        c = ref + constrain(target - ref, -step, step);
+        lockVel = 0;
+        lockSince = 0;
+        if (side != 0) forkNow = true;                  // LEFT / RIGHT: slow down (and leave turbo) at the junction; CENTER keeps speed
+        if (side != 0 && onSide && stubWide) stubDir = side;    // line ends here -> turn to the priority side
+      }
+    }
+
+    // ---- STRICT T IGNORE (overrides Priority while there is a line straight ahead) ----
+    //  a crossing bar is passed at full speed (no forkNow here)
+    if (haveRef && armed && mode == M_PID) {
+      unsigned long nm = millis();
+      int wideAt = (tgWidth > 0) ? min((int)(tgWidth + 0.5f) + 2, LINE_W_MAX + 1) : LINE_W_MAX + 1;
+      int realBlobs = 0;
+      for (int n = 0; n < nB; n++) if (bB[n] > bA[n]) realBlobs++;
+      bool junction = (maxRun >= wideAt) || (realBlobs >= 2);
+      if (!junction) tgBlocked = false;
+
+      bool thin = false, bar = false;
+      float thinPos = tgHeading, best = STEP * 2.0f;
+      int barA = 0, barB = 0;
+      for (int n = 0; n < nB; n++) {
+        int wn = bB[n] - bA[n] + 1;
+        float pos = (weights[bA[n]] + weights[bB[n]]) / 2.0f;
+        if (wn < wideAt) {
+          if (fabsf(pos - tgHeading) <= best) { best = fabsf(pos - tgHeading); thinPos = pos; thin = true; }
+        } else if (tgHeading >= weights[bA[n]] - STEP && tgHeading <= weights[bB[n]] + STEP) {
+          bar = true; barA = bA[n]; barB = bB[n];
+        }
+      }
+
+      bool active = tgValid && !tgBlocked && (junction || nm < tgUntil) && (thin || bar);
+      if (active && junction) {
+        if (nm >= tgUntil) tgStart = nm;
+        tgUntil = nm + JCT_HOLD_MS;
+        if (nm - tgStart > TG_MAX_MS) { tgBlocked = true; active = false; tgUntil = 0; }
+      }
+
+      if (active) {
+        float target = thin ? thinPos : tgHeading;
+        c = ref + constrain(target - ref, -60.0f, 60.0f);
+        if (bar) {
+          bool xl = weights[barA] < tgHeading - STEP * 3.0f;
+          bool xr = weights[barB] > tgHeading + STEP * 3.0f;
+          if (xl || xr) { barSeenMs = nm; barSide = (xl && xr) ? 0 : (xl ? -1 : 1); }
+        }
+        stubDir = 0; branchEdge = 0; branchPending = false;
+        lastStubMs = 0; prioSeenMs = 0;
+        lockVel = 0; lockSince = 0;
+      } else if (!junction && nm >= tgUntil) {      // clean line: remember position and width
+        if (!tgValid) { tgHeading = c; tgValid = true; }
+        else tgHeading += 0.07f * (c - tgHeading);
+        int wn = bestB - bestA + 1;
+        if (wn <= LINE_W_MAX) tgWidth = (tgWidth > 0) ? tgWidth + 0.05f * (wn - tgWidth) : wn;
+      }
+      if (tgBlocked) tgHeading = c;                 // follow the curve again
+    } else {
+      tgValid = false;
+    }
+
     if (stubWide && stubDir != 0 && w >= STUB_MIN_W) {
       lastStubDir = stubDir;
       lastStubMs = millis();
@@ -1421,8 +1514,8 @@ void calculatePID() {
   derivative = constrain(derivative, -800, 800);
 
   float pErr = smoothError;
-  if (fabsf(pErr) <= DEADBAND) pErr = 0;
-  else pErr -= (pErr > 0 ? DEADBAND : -DEADBAND);
+  if (fabsf(pErr) <= DEADBAND) pErr *= CENTER_P;
+  else pErr -= (pErr > 0 ? DEADBAND : -DEADBAND) * (1.0f - CENTER_P);
 
   float kpEff = cfg.kp * (1.0 + 0.4 * hardness);
   float rawC = (kpEff * pErr) + (cfg.ki * integral) + (cfg.kd * derivative);
@@ -1619,7 +1712,7 @@ void checkFinish(unsigned long ms) {
   if (mode == M_END) return;
 
   // ALL-BLACK AUTO STOP: every sensor sees black (finish box), only after the robot was armed
-  if (STOP_AT_END && armed && activeCount >= NUM_SENSORS) {
+  if (STOP_AT_END && armed && mode == M_PID && activeCount >= NUM_SENSORS) {
     if (allBlackStart == 0) allBlackStart = ms;
     if ((ms - allBlackStart) >= ALL_BLACK_MS) {
       mode = M_END;
@@ -1685,8 +1778,39 @@ void handlePID(unsigned long ms) {
     float hardBefore = hardness;
     markHard(1.0);
 
-    // T-END (IGNORE mode): line ended right after a T bar -> turn
-    if (!SPEED_TRACK && IGNORE_T_JUNCTION && armed && lastBarMs != 0 && ms - lastBarMs < BAR_END_MS) {
+    // line ended right after a T bar: go straight first, turn only if nothing is ahead
+    gapFromJct = false;
+    if (armed && barSeenMs != 0 && ms - barSeenMs < JCT_MEMORY_MS) {
+      turboOn = false; straightSince = 0;
+      int d = (barSide != 0) ? barSide : prioDir();
+      if (d != 0) lastDirection = d;
+      gapK = 0; gapFromJct = true; cornerBrakeUntil = 0;
+      barSeenMs = 0;
+      mode = M_GAP;
+      return;
+    }
+
+    // line ended right after a junction -> the menu Priority decides
+    if (armed && jctSeenMs != 0 && ms - jctSeenMs < JCT_MEMORY_MS) {
+      turboOn = false; straightSince = 0;
+      if (cfg.priority == PRIO_CENTER) {                 // go straight first
+        if (jctExtra != 0) lastDirection = jctExtra;     // used only if nothing is found ahead
+        gapK = 0;
+        gapFromJct = true;
+        cornerBrakeUntil = 0;
+        mode = M_GAP;
+        return;
+      }
+      if (prioSeenMs != 0 && ms - prioSeenMs < JCT_MEMORY_MS) {   // a path was there -> turn that way
+        lastDirection = prioDir();
+        cornerBrakeUntil = ms + CORNER_BRAKE_MS;
+        mode = M_CORNER;
+        return;
+      }
+    }
+
+    // T-END (IGNORE mode): a long bar (older than the bar memory) ended -> turn
+    if (IGNORE_T_JUNCTION && armed && lastBarMs != 0 && ms - lastBarMs < BAR_END_MS) {
       int d = prioDir();
       if (d == 0) d = (lastDirection != 0) ? lastDirection : 1;
       lastBarMs = 0;
@@ -1715,7 +1839,7 @@ void handlePID(unsigned long ms) {
     bool cornerNow = cornerHint || sideExit || fabsf(error) >= GAP_STRAIGHT_ERR ||
                      (inCurve && fabsf(error) >= CORNER_ERR);
     turboOn = false; straightSince = 0;
-    if (SPEED_TRACK && !cornerHint && fabsf(error) >= 500.0f) {
+    if (!cornerHint && fabsf(error) >= SPEED_CORNER_ERR) {   // speed track: lost far off-centre = corner
       cornerNow = true;
       lastDirection = (error < 0) ? -1 : 1;
     }
@@ -1735,7 +1859,7 @@ void handlePID(unsigned long ms) {
   if (activeCount <= ARM_COUNT) armed = true;
 
   // side branch detection (Priority LEFT / RIGHT, or the loop exit side)
-  if ((!IGNORE_T_JUNCTION || BRANCH_IN_IGNORE) && armed && !branchPending && prioDir() != 0) {
+  if (armed && !branchPending && prioDir() != 0) {
     if (branchEdge != 0 && branchEdge == prioDir()) {
       if (++branchCnt >= BRANCH_CONFIRM) {
         branchCnt = 0;
@@ -1748,7 +1872,7 @@ void handlePID(unsigned long ms) {
     }
   }
 
-  if (armed && isFinishPattern()) {
+  if (armed && isFinishPattern() && wideStart != 0 && (ms - wideStart) >= FINISH_SLOW_MS) {
     setMotors(JUNCTION_SPEED, JUNCTION_SPEED, false);
     currentBase = JUNCTION_SPEED;
     markHard(0.5);
@@ -1760,14 +1884,16 @@ void handlePID(unsigned long ms) {
 }
 
 // GAP: line vanished while going straight -> drive STRAIGHT for GAP_MS.
-// Not found in time -> BACK-TRACK (reverse to the old line, then search).
+// Not found in time:
+//   - a direction is known and the gap did not start at a junction -> CORNER turn
+//   - after a junction, or no direction known yet -> BACK-TRACK (reverse to the old line, then search)
 void handleGap(unsigned long ms) {
   if (lineFound) { mode = M_PID; markHard(0.6); return; }
 
-  if (ms - lostSince < (SPEED_TRACK ? SPEED_GAP_MS : GAP_MS)) {
+  if (ms - lostSince < (gapFromJct ? max(GAP_MS, JCT_STRAIGHT_MS) : GAP_MS)) {
     setMotors((int)(GAP_SPEED * (1.0f + gapK)), (int)(GAP_SPEED * (1.0f - gapK)));
     currentBase = GAP_SPEED;
-  } else if (SPEED_TRACK) {
+  } else if (!gapFromJct && lastDirection != 0) {
     mode = M_CORNER;
     lostSince = ms;
     cornerBrakeUntil = ms + CORNER_BRAKE_MS;
@@ -1835,15 +1961,29 @@ void handleCorner(unsigned long ms) {
 void handleUturn(unsigned long ms) {
   unsigned long t = ms - uStart;
   if (t > UTURN_MAX_MS) {
-    stopMotors();
-    if (lineFound && (mask & M_CENTER) && activeCount <= CENTER_MAX_CNT) {
-      mode = M_PID;
-      wasLost = true;
-      currentBase = MIN_SPEED;
-      markHard(0.5);
+    stopMotors();                       // gave up: wait here until the robot is put back on the line
+    // a normal-width line anywhere under the sensors (all-black / air / bar does not count), seen steadily
+    bool seen = lineFound && activeCount >= 1 && activeCount <= CENTER_MAX_CNT && maxRun <= CENTER_MAX_CNT;
+    if (seen) {
+      if (resumeSince == 0) resumeSince = ms;
+      if (ms - resumeSince >= RESUME_STABLE_MS) {
+        resumeSince = 0;
+        mode = M_PID;
+        wasLost = true;
+        integral = 0;
+        currentBase = MIN_SPEED;
+        turboOn = false; straightSince = 0; corrT = 0;
+        lockVel = 0; lockSince = 0;
+        lastSeenMs = 0;
+        gapK = 0; cornerBrakeUntil = 0;
+        markHard(0.5);
+        markCheckpoint(ms);
+        return;
+      }
     } else {
-      botStopped = true;                // line not found -> freeze timer
+      resumeSince = 0;
     }
+    botStopped = true;                  // line not found -> freeze timer
     return;
   }
 
@@ -1905,8 +2045,8 @@ void handleTurn(unsigned long ms) {
     }
   }
 
-  int inner = -TURN_SPEED;                              // hard pivot
-  if (turnSoft == 1)      inner = -TURN_SPEED / 2;      // soft corner turn
+  int inner = -TURN_SPEED;                              // hard pivot (back-track sweep)
+  if (turnSoft == 1)      inner = -TURN_SPEED / 2;      // soft corner turn (T-end / bar end)
   else if (turnSoft == 2) inner =  TURN_SPEED / 3;      // soft arc (branch)
   if (turnDir < 0) setMotors(inner, TURN_SPEED);
   else             setMotors(TURN_SPEED, inner);
@@ -1936,9 +2076,12 @@ void resetRunState() {
   turboOn = false; corrT = 0; lockSince = 0; lockVel = 0; forkNow = false; turnSoft = 0;
   awUntil = 0; awWinStart = 0; awCount = 0; awSign = 0; awHitsRun = 0;
   backStart = 0; backFoundMs = 0;
-  lastSeenMs = 0; backTurn = 0;
+  lastSeenMs = 0; backTurn = 0; resumeSince = 0;
   loopReset(); loopCoolUntil = 0; loopCalmMs = 0; lEvLastMs = 0; loopsPassed = 0;
   sideNow = false; sideDir = 0;
+  jctCnt = 0; jctUntil = 0;
+  jctSeenMs = 0; prioSeenMs = 0; jctExtra = 0; gapFromJct = false;
+  tgHeading = 0; tgWidth = 0; tgValid = false; tgBlocked = false; tgUntil = 0; tgStart = 0; barSeenMs = 0; barSide = 0;
   setLineWidth(4);
 }
 
@@ -2169,8 +2312,8 @@ void runRobot() {
       drawTimer(frozenMs, false, true);
     }
 
-    // OLED redraw blocks the loop ~20 ms: only when calm, never in turbo
-    if (!SPEED_TRACK && cfg.liveTimer && !timerFrozen && ms - lastTimerDraw >= RUN_DISPLAY_MS &&
+    // live timer (System menu): OLED redraw blocks the loop ~20 ms, so only when calm, never in turbo
+    if (cfg.liveTimer && !timerFrozen && ms - lastTimerDraw >= RUN_DISPLAY_MS &&
         mode == M_PID && !turboOn && !loopMode && hardness < 0.15f && fabsf(smoothError) < CURVE_START) {
       lastTimerDraw = ms;
       drawTimer(ms - runStartMs - pausedTotal, false);
@@ -2220,7 +2363,7 @@ void runRobot() {
 //  UP / DOWN = cursor | RIGHT or OK = open group | LEFT / RIGHT = change value (hold = repeat)
 //  OK on a number = big edit screen (LEFT/RIGHT = 1 step, UP/DOWN = 10 steps, OK = done)
 //  OK on ON/OFF or a choice = next choice | "< Back" (or LEFT on an action row) = back
-enum ActId : uint8_t { ACT_NONE, ACT_RUN, ACT_CAL, ACT_VIEW, ACT_SAVE, ACT_BACK, ACT_MTEST, ACT_RESET, ACT_BAT, ACT_LAPS, ACT_REPORT,
+enum ActId : uint8_t { ACT_RUN, ACT_CAL, ACT_VIEW, ACT_SAVE, ACT_BACK, ACT_MTEST, ACT_RESET, ACT_BAT, ACT_LAPS, ACT_REPORT,
                        ACT_LOAD0, ACT_LOAD1, ACT_LOAD2, ACT_STORE0, ACT_STORE1, ACT_STORE2,
                        ACT_UNDO, ACT_PRESETRST, ACT_CALRST, ACT_GRAPH, ACT_SMOOTH };
 enum GroupId : uint8_t { G_MAIN, G_PID, G_SPEED, G_TURN, G_SENS, G_SPEC, G_SYS, G_EXT, G_TURBO, G_PRE,
@@ -2306,7 +2449,7 @@ const Item sensItems[] = {
 
 const Item specItems[] = {
   IT_ACT("< Back",       ACT_BACK),
-  IT_U16("Gap time",     gapMs,       10, 50,  1000, "ms"),
+  IT_U16("Gap time",     gapMs,       10, 0,   1000, "ms"),
   IT_INT("Gap speed",    gapSpd,      5,  60,  255,  ""),
   IT_CHO("T/branch",     jmode,       1,  jNames),
   IT_CHO("Priority",     priority,    2,  prioNames),
@@ -3022,12 +3165,8 @@ void goBack() {                          // preset editor -> Presets menu, any o
 void doAction(uint8_t id) {
   switch (id) {
     case ACT_RUN:
-#if AUTO_CAL_ON_RUN
-      if (calibrateAndConfirm()) runRobot();
-#else
       if (!calibrated) { if (calibrateAndConfirm()) runRobot(); }   // first time: calibrate
       else runRobot();                                              // already calibrated: run directly
-#endif
       break;
     case ACT_CAL:   calibrateOnly();  break;
     case ACT_CALRST: resetCalibration(); break;
@@ -3123,6 +3262,8 @@ void setup() {
   if (loadAll()) message("Venom LFR", "Settings loaded", 800);
   else           message("Venom LFR", "Calibrate first", 800);
 
+  fixSpeeds();                                          // also covers the "nothing saved yet" case
+  savedCfg = cfg;
   updateBattery(true);
 }
 
