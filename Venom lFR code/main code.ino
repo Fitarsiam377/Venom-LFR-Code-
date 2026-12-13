@@ -260,7 +260,7 @@ const float TURBO_HARD_OUT  = 0.40f;
 // anti-wobble: AW_FLIPS swings (> +-AW_MIN_ERR) inside AW_WINDOW_MS
 const float AW_MIN_ERR   = 150.0f;
 const unsigned long AW_WINDOW_MS = 500;
-const int   AW_FLIPS     = 4;
+const int   AW_FLIPS     = 3;
 const float AW_KP_SCALE  = 0.70f;
 
 // line lock
@@ -970,6 +970,32 @@ bool autoCalibrate() {
   return true;
 }
 
+void recoverDisplay();   // defined lower down
+
+// saves ONLY the calibration (+ auto Invert); unsaved menu values stay unsaved
+bool saveCalibration() {
+  Settings now = cfg;
+  cfg = savedCfg;
+  cfg.invert = now.invert;
+  message("Saving...", "Please wait", 0);
+  bool ok = saveAll();
+  recoverDisplay();
+  cfg = now;
+  if (ok) { savedCfg.invert = now.invert; calDirty = false; }
+  return ok;
+}
+
+// forget the old track calibration
+void resetCalibration() {
+  waitRelease(BTN_OK);
+  if (!askYes("RESET calibration?", "For a new track")) return;
+  for (uint8_t i = 0; i < NUM_SENSORS; i++) { minV[i] = 0; maxV[i] = 4095; }
+  calibrated = false;
+  bool ok = saveCalibration();
+  message(ok ? "Calibration reset" : "Reset (not saved)", "Now Calibrate", 1300);
+  resyncButtons();
+}
+
 // runs the calibration and draws the result screen (last two lines = lastA / lastB)
 bool calibrateShow(const char *lastA, const char *lastB) {
 #if AUTO_CALIBRATE
@@ -983,6 +1009,8 @@ bool calibrateShow(const char *lastA, const char *lastB) {
   for (uint8_t i = 0; i < NUM_SENSORS; i++)
     if (maxV[i] < minV[i] || (maxV[i] - minV[i]) < 200) weak++;
 
+  bool saved = saveCalibration();
+
   oled.clearDisplay();
   oled.setTextSize(1);
   oled.setTextColor(SSD1306_WHITE);
@@ -995,6 +1023,7 @@ bool calibrateShow(const char *lastA, const char *lastB) {
     snprintf(b, sizeof(b), "Invert %s%s", cfg.invert ? "ON" : "OFF", AUTO_POLARITY ? " (auto)" : "");
     oled.print(b);
   }
+  oled.setCursor(0, 32); oled.print(saved ? "Saved to flash" : "SAVE FAILED");
   oled.setCursor(0, 40); oled.print(lastA);
   if (lastB[0]) { oled.setCursor(0, 52); oled.print(lastB); }
   oled.display();
@@ -1329,7 +1358,7 @@ void readLine() {
       if (forkPicked) {
         c = ref + constrain(c - ref, -FORK_SLEW, FORK_SLEW);
         lockSince = 0;
-      } else if (w <= LINE_W_MAX && LOCK_HOLD_MS > 0) {
+      } else if ((w <= LINE_W_MAX || (IGNORE_T_JUNCTION && w < WIDE_FULL)) && LOCK_HOLD_MS > 0) {
         if (fabsf(c - pred) > LOCK_JUMP) {
           unsigned long nm = millis();
           if (lockSince == 0) lockSince = nm;
@@ -1960,6 +1989,31 @@ struct RunStats {
 };
 RunStats rs = {};
 
+// ---------------- Run recorder (last ~30 s, RAM only) ----------------
+const int LOG_N = 2048;
+const uint8_t LOG_EVERY = 5;              // one sample per 5 loops (~15 ms)
+int8_t   logErr[LOG_N];
+uint8_t  logFlg[LOG_N];                   // 1 = line lost, 2 = lock rejected a jump, 4 = turbo
+uint16_t logHead = 0, logCount = 0;
+uint32_t logTotal = 0;
+uint8_t  logTick = 0, logPend = 0;
+
+void logReset() { logHead = 0; logCount = 0; logTotal = 0; logTick = 0; logPend = 0; }
+
+void logSample() {
+  if (!lineFound)               logPend |= 1;     // flags are collected so short events are kept
+  if (lockSince != 0)           logPend |= 2;
+  if (mode == M_PID && turboOn) logPend |= 4;
+  if (++logTick < LOG_EVERY) return;
+  logTick = 0;
+  logErr[logHead] = (int8_t)constrain((int)(error / 28.0f), -125, 125);
+  logFlg[logHead] = logPend;
+  logPend = 0;
+  logHead = (logHead + 1) % LOG_N;
+  if (logCount < LOG_N) logCount++;
+  logTotal++;
+}
+
 void drawFinish(uint32_t finalMs, bool newBest) {
   char b[16];
   oled.clearDisplay();
@@ -2043,6 +2097,7 @@ void runRobot() {
   resetRunState();
   botStopped = false;
   rs = RunStats();
+  logReset();
   for (uint8_t k = 0; k < 4; k++) readLine();     // seed the line position -> line lock is active from the very first loop
   uint32_t lastLoopUs = micros();
 
@@ -2078,6 +2133,8 @@ void runRobot() {
       case M_BACK:     handleBack(ms);     break;
       case M_END:      break;
     }
+
+    if (!timerFrozen) logSample();
 
     // run report counters
     if (mode != prevMode) {
@@ -2165,7 +2222,7 @@ void runRobot() {
 //  OK on ON/OFF or a choice = next choice | "< Back" (or LEFT on an action row) = back
 enum ActId : uint8_t { ACT_NONE, ACT_RUN, ACT_CAL, ACT_VIEW, ACT_SAVE, ACT_BACK, ACT_MTEST, ACT_RESET, ACT_BAT, ACT_LAPS, ACT_REPORT,
                        ACT_LOAD0, ACT_LOAD1, ACT_LOAD2, ACT_STORE0, ACT_STORE1, ACT_STORE2,
-                       ACT_UNDO, ACT_PRESETRST };
+                       ACT_UNDO, ACT_PRESETRST, ACT_CALRST, ACT_GRAPH, ACT_SMOOTH };
 enum GroupId : uint8_t { G_MAIN, G_PID, G_SPEED, G_TURN, G_SENS, G_SPEC, G_SYS, G_EXT, G_TURBO, G_PRE,
                          G_PS0, G_PS1, G_PS2,            // SAFE / NORMAL / FAST editor
                          G_RST };
@@ -2186,6 +2243,7 @@ const char *const dirNames[2] = {"NORMAL", "FLIP"};
 const Item mainItems[] = {
   IT_ACT("RUN",          ACT_RUN),
   IT_ACT("Calibrate",    ACT_CAL),
+  IT_ACT("Reset calibration", ACT_CALRST),
   IT_ACT("Sensor view",  ACT_VIEW),
   IT_SUB("Presets",      G_PRE),
   IT_SUB("PID tuning",   G_PID),
@@ -2276,6 +2334,7 @@ const Item extItems[] = {
   IT_INT("Brake drop",   sbDrop,    5, 10, 150, ""),
   IT_ACT("Lap stats",    ACT_LAPS),
   IT_ACT("Run report",   ACT_REPORT),
+  IT_ACT("Run graph",    ACT_GRAPH),
   IT_CHO("Battery",      batOn,     1, offOn),
   IT_U8 ("Cells (S)",    batCells,  1, 1,  4,   "S"),
   IT_FLT("Div ratio",    batRatio,  0.01f, 1, 10, 2),
@@ -2308,6 +2367,7 @@ const Item preItems[] = {
   IT_ACT("Load SAFE",    ACT_LOAD0),
   IT_ACT("Load NORMAL",  ACT_LOAD1),
   IT_ACT("Load FAST",    ACT_LOAD2),
+  IT_ACT("Load SMOOTH",  ACT_SMOOTH),
   IT_ACT("Store SAFE",   ACT_STORE0),
   IT_ACT("Store NORMAL", ACT_STORE1),
   IT_ACT("Store FAST",   ACT_STORE2),
@@ -2817,6 +2877,51 @@ void reportScreen() {
   resyncButtons();
 }
 
+// ---------------- Run graph screen (Extras > Run graph) ----------------
+// error trace (up = line on the right). Bottom marks: turbo / lock reject / line lost
+void graphScreen() {
+  waitRelease(BTN_OK);
+  resyncButtons();
+  int maxOff = (logCount > 128) ? logCount - 128 : 0;
+  int off = 0;
+  bool redraw = true;
+  while (true) {
+    scanButtons();
+    if (ev[B_OK]) break;
+    if (ev[B_RIGHT]) { off += 32;  redraw = true; }
+    if (ev[B_LEFT])  { off -= 32;  redraw = true; }
+    if (ev[B_UP])    { off += 128; redraw = true; }
+    if (ev[B_DOWN])  { off -= 128; redraw = true; }
+    off = constrain(off, 0, maxOff);
+
+    if (redraw) {
+      redraw = false;
+      oled.clearDisplay();
+      oled.setTextColor(SSD1306_WHITE);
+      oled.setTextSize(1);
+      oled.setCursor(0, 0);
+      if (logCount == 0) oled.print("No run data");
+      else {
+        oled.print("t~");
+        oled.print((logTotal - logCount + off) * LOG_EVERY * (LOOP_US / 1000000.0f), 1);
+        oled.print("s  <> OK");
+        for (uint8_t x = 0; x < 128; x += 4) oled.drawPixel(x, 31, SSD1306_WHITE);
+        for (int x = 0; x < 128 && off + x < logCount; x++) {
+          int i = (logHead + LOG_N - logCount + off + x) % LOG_N;
+          oled.drawPixel(x, 31 - logErr[i] * 21 / 125, SSD1306_WHITE);
+          if (logFlg[i] & 4) oled.drawFastVLine(x, 54, 2, SSD1306_WHITE);
+          if (logFlg[i] & 2) oled.drawFastVLine(x, 58, 2, SSD1306_WHITE);
+          if (logFlg[i] & 1) oled.drawFastVLine(x, 62, 2, SSD1306_WHITE);
+        }
+      }
+      oled.display();
+    }
+    delay(5);
+  }
+  waitRelease(BTN_OK);
+  resyncButtons();
+}
+
 // ---------------- Presets ----------------
 const char *const preNames[3] = {"SAFE", "NORMAL", "FAST"};
 
@@ -2828,6 +2933,56 @@ void loadPreset(uint8_t i) {                 // use now (RAM). SAVE keeps it aft
   waitRelease(BTN_OK);
   message("Preset loaded:", preNames[i], 900);
   message("Ready - press RUN", "SAVE = keep it", 900);
+}
+
+// ESP32 v3 driving feel: no turbo, same PID, speed falls evenly with the curve
+void fillSmooth(Settings &c) {
+  c.tbOn = 0;
+  c.kp = 0.030f; c.ki = 0.000f; c.kd = 0.45f;
+  c.base = 160; c.minSpd = 120; c.maxSpd = 255;
+  c.deadband = 300; c.errF = 0.30f; c.dF = 0.20f; c.rawErrLim = 2000;
+  c.accel = 6; c.decel = 15; c.slew = 25;
+  c.sharpErr = 2900; c.sharpOut = 170; c.sharpIn = -80;
+  c.baseEnd = 5; c.minStart = 100;
+}
+
+// shows the values first; OK on APPLY loads them (RAM until SAVE), LEFT = back
+void loadSmooth() {
+  Settings v = cfg;
+  fillSmooth(v);
+  waitRelease(BTN_OK);
+  resyncButtons();
+
+  oled.clearDisplay();
+  oled.setTextColor(SSD1306_WHITE);
+  oled.setTextSize(1);
+  oled.setCursor(0, 0);   oled.print("SMOOTH   Turbo OFF");
+  oled.drawFastHLine(0, 9, 128, SSD1306_WHITE);
+  oled.setCursor(0, 13);  oled.print("Kp "); oled.print(v.kp, 3);
+  oled.setCursor(0, 23);  oled.print("Ki "); oled.print(v.ki, 3);
+  oled.setCursor(0, 33);  oled.print("Kd "); oled.print(v.kd, 2);
+  oled.setCursor(68, 13); oled.print("Base "); oled.print(v.base);
+  oled.setCursor(68, 23); oled.print("Max  "); oled.print(v.maxSpd);
+  oled.setCursor(68, 33); oled.print("Min  "); oled.print(v.minSpd);
+  oled.fillRect(0, 50, 44, 13, SSD1306_WHITE);        // APPLY button
+  oled.setTextColor(SSD1306_BLACK);
+  oled.setCursor(7, 53);  oled.print("APPLY");
+  oled.setTextColor(SSD1306_WHITE);
+  oled.setCursor(50, 53); oled.print("OK   <=back");
+  oled.display();
+
+  while (true) {
+    scanButtons();
+    if (ev[B_OK]) break;
+    if (ev[B_LEFT]) { waitRelease(BTN_LEFT); resyncButtons(); return; }
+    delay(5);
+  }
+  waitRelease(BTN_OK);
+  fillSmooth(cfg);
+  fixSpeeds();
+  message("Preset applied:", "SMOOTH", 900);
+  message("Ready - press RUN", "SAVE = keep it", 900);
+  resyncButtons();
 }
 
 void storePreset(uint8_t i) {                // remember the current values in this slot
@@ -2875,6 +3030,7 @@ void doAction(uint8_t id) {
 #endif
       break;
     case ACT_CAL:   calibrateOnly();  break;
+    case ACT_CALRST: resetCalibration(); break;
     case ACT_VIEW:  viewSensors();    break;
     case ACT_SAVE:  saveWithNotice(); break;
     case ACT_BACK:  waitRelease(BTN_OK); goBack(); break;
@@ -2885,6 +3041,8 @@ void doAction(uint8_t id) {
     case ACT_BAT:   batteryScreen();  break;
     case ACT_LAPS:  lapScreen();      break;
     case ACT_REPORT: reportScreen();  break;
+    case ACT_GRAPH: graphScreen();    break;
+    case ACT_SMOOTH: loadSmooth();    break;
     case ACT_LOAD0: case ACT_LOAD1: case ACT_LOAD2:    loadPreset(id - ACT_LOAD0);   break;
     case ACT_STORE0: case ACT_STORE1: case ACT_STORE2: storePreset(id - ACT_STORE0); break;
   }
