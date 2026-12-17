@@ -1,41 +1,19 @@
 // =====================================================================
-//  Venom LFR  -  CONTEST build (v14d, speed track, NO dead code)
+//  Venom LFR  -  CONTEST build (v15k, FINAL ROUND profile)
 //  STM32F401 Black Pill | TB6612FNG | 16ch analog MUX | SSD1306 | 5 buttons
 //
-//  Based on v14c. Settings layout and SAVE_MAGIC are UNCHANGED, so the saved
-//  calibration and saved values stay valid.
+//  v15k (Final Round) - CENTER 3-way BOOST + tuned LOOP + T/box ignore + STOP:
+//   - Loop detection tuned: DEG 250, rate 3.7, leak 0.996 (more real-loop, less S false)
+//   - Priority CENTER + 3-way (L+C+R) → brief speed boost while locked on center
+//   - stopEnd = 1 (ON): ALL 16 sensors black → hard STOP (+20 mark)
+//   - ESP-style center-prefer + harder T-ignore for yellow box
+//   - SIMPLE_TRACK = 0 | T/branch = IGNORE | Priority = CENTER
+//   - Defaults: Base 160 / Min 110 / Max 220, gapMs 350
+//   - SAVE_MAGIC changed (v15k) -> new defaults; CALIBRATE once again
 //
-//  v14d (everything works, SPEED_TRACK stays 1):
-//   - SPEED_TRACK no longer switches features off. It only marks the speed-track tuning:
-//       * a crossing bar never slows the robot (strict T ignore, no forkNow)
-//       * CENTER priority keeps full speed through a junction
-//       * line lost far off-centre = corner (SPEED_CORNER_ERR)
-//   - LOOP PASS system is always active (heading estimate, remembered side lines, loop exit).
-//   - T/branch menu item works again: IGNORE = bars never steer, TAKE = bars are taken by Priority
-//     (and barPending / T-END logic is reachable). Inside a loop bars are always taken.
-//   - Live timer menu item works again (OLED redraw only on calm straights, never in turbo).
-//   - BACK-TRACK is reachable: a gap that ends without finding the line goes
-//       * to a CORNER turn if the robot already knows a direction and the gap did not start at a junction
-//       * to BACK-TRACK (reverse to the old line, then sweep) after a junction, or when no direction is known yet
-//   - Removed unused code: manual calibration, switch macros that were always 1,
-//     unused constants (M_LEFT, M_RIGHT, BRANCH_IN_IGNORE, LOOP_ENABLE).
-//
-//  v14c (resume after line lost):
-//   - After the robot gave up and stopped (LINE LOST), it starts again by itself as soon as it is put
-//     on the line anywhere under the sensors, after a short steady check.
-//   - ALL-BLACK auto stop works only in normal line following (M_PID).
-//
-//  v14b (crossing bars):
-//   - A bar / + crossing the line is ignored: the robot keeps the line AND its speed.
-//   - White-zone detection ignores 1-sensor white notches inside a wide black bar.
-//   - The finish-pattern slow-down starts only after FINISH_SLOW_MS.
-//
-//  v14 (contest):
-//   - Defaults: Base 180 / Min 150 / Max 255, Priority CENTER, T/branch IGNORE, Live timer OFF.
-//   - Saved values are sanity-checked at load (Min <= Base <= Max).
-//
-//  v11:
-//   - LOOP PASS system: robot estimates its own heading from the wheel command.
+//  MENU CHECKLIST before run (FINAL ROUND):
+//   Calibrate on THIS track paper  |  T/branch = IGNORE  |  Priority = CENTER
+//   White zone = OFF  |  Turbo = ON  |  Stop at end = ON  |  then RUN
 // =====================================================================
 #include <Arduino.h>
 #include <Wire.h>
@@ -81,25 +59,28 @@
 #define FIND_MS       4000
 #define FIND_SPEED  CAL_SPEED
 #define WIDE_SUM      7000
-// speed-track tuning profile (see header). All features stay active.
+// speed-track tuning profile
 #define SPEED_TRACK 1
+// track has ONLY straight lines and 90 degree corners: junction / loop / bar / white-zone logic is OFF
+#define SIMPLE_TRACK 0
 const float SPEED_CORNER_ERR = 1200.0f;  // lost this far off-centre = corner (was 500: glare on a straight made it turn back)
 // IGNORE (jmode 0): T / + bars never steer the robot. TAKE (jmode 1) and inside a loop they are taken like a branch.
 #define IGNORE_T_JUNCTION   (cfg.jmode == 0 && !loopMode)
 
-// ---- LOOP PASS ----
-const float LOOP_DEG_PER_PWM_S = 3.4f;       // heading estimate: degrees per second for 1 PWM wheel difference
-                                             //  = (Vmax_mm_s / 255) / wheelbase_mm * 57.3   (Vmax = speed at PWM 255)
-                                             //  loop never detected -> raise it, false detections -> lower it
-const float LOOP_DEG         = 280.0f;       // turning in one direction this far = a loop
-const float LOOP_ENTRY_DEG   = 40.0f;        // side lines inside this angle from the start are the loop ENTRY (never an exit)
-const float LOOP_WIN_DEG     = 70.0f;        // remembered side line is matched +-this around one full circle later
-const int   LOOP_STRAIGHT_PWM = 12;          // wheel difference below this = driving straight
-const float LOOP_LEAK        = 0.997f;       // heading estimate fades on straights / S curves (per 3 ms loop)
-const unsigned long LOOP_EV_GAP_MS     = 200;    // min time between two remembered side lines
-const unsigned long LOOP_CALM_MS       = 500;    // straight this long (and heading ~0) = forget remembered side lines
-const unsigned long LOOP_MODE_MAX_MS   = 3500;   // loop mode gives up after this (stops endless circling)
-const unsigned long LOOP_COOL_MS       = 1500;   // after an exit no new loop is detected for this time
+// ---- LOOP PASS (tuned sensitivity) ----
+//  loop NEVER detected  → raise LOOP_DEG_PER_PWM_S  or  lower LOOP_DEG
+//  FALSE loops on S/curve → lower LOOP_DEG_PER_PWM_S or raise LOOP_DEG / stronger LEAK
+const float LOOP_DEG_PER_PWM_S = 3.7f;       // was 3.4: heading builds faster = more sensitive
+                                             //  = (Vmax_mm_s / 255) / wheelbase_mm * 57.3
+const float LOOP_DEG         = 250.0f;       // was 280: real loop triggers a bit sooner
+const float LOOP_ENTRY_DEG   = 35.0f;        // was 40: tighter entry side-line window
+const float LOOP_WIN_DEG     = 80.0f;        // was 70: wider exit match after ~360°
+const int   LOOP_STRAIGHT_PWM = 10;          // was 12: small wheel diffs still count as turning
+const float LOOP_LEAK        = 0.996f;       // was 0.997: more fade on pure straights (fewer S false-loops)
+const unsigned long LOOP_EV_GAP_MS     = 180;    // was 200: remember side lines a bit more often
+const unsigned long LOOP_CALM_MS       = 450;    // was 500: forget remembered sides sooner if calm
+const unsigned long LOOP_MODE_MAX_MS   = 3500;   // give up after this (stops endless circling)
+const unsigned long LOOP_COOL_MS       = 1200;   // was 1500: next loop allowed sooner after exit
 const uint8_t LOOP_MAX_EV    = 6;
 
 // ---- junction priority ----
@@ -117,13 +98,13 @@ struct Settings {
   float kp = 0.030f;
   float ki = 0.000f;
   float kd = 0.55f;
-  int   base = 180;
-  int   maxSpd = 255;
-  int   minSpd = 150;
+  int   base = 160;
+  int   maxSpd = 220;
+  int   minSpd = 110;
   bool  invert = false;
   bool  reverse = false;
   uint8_t priority = DEFAULT_PRIORITY;
-  uint16_t gapMs = 300;
+  uint16_t gapMs = 350;
   uint8_t  jmode = 0;           // 0 = IGNORE T bars, 1 = TAKE T bars
 
   int   deadband  = 300;
@@ -141,9 +122,9 @@ struct Settings {
   int   uturnSpd  = 120;
   int   blackTh   = 500;
   uint16_t finishMs = 100;
-  uint8_t  stopEnd  = 1;
+  uint8_t  stopEnd  = 1;            // v15j FINAL: ON → all-black finish box STOP (+20 mark)
   int   gapSpd    = 120;
-  uint8_t  invOn       = 1;
+  uint8_t  invOn       = 0;
   uint8_t  invMinBlack = 10;
   uint16_t invHold     = 250;
   uint8_t  flipA      = 0;
@@ -175,8 +156,8 @@ struct Settings {
   int      tbExit   = 1000;
   uint8_t  baseEnd  = 30;
   uint8_t  minStart = 60;
-  int      lockJump = 1100;
-  uint16_t lockHold = 60;
+  int      lockJump = 2000;
+  uint16_t lockHold = 90;
   int      forkSlew = 200;
 
   Preset   pre[3] = {
@@ -221,7 +202,7 @@ struct Item {
   const char *const *labels;
 };
 
-Adafruit_SSD1306 oled(128, 64, &Wire, -1);
+Adafruit_SSD1306 oled(128, 64, &Wire, -1, 400000, 400000);
 
 // =====================================================================
 //  Tuning constants
@@ -240,8 +221,8 @@ int         LINE_W_MAX  = 6;
 int         STUB_MIN_W  = 8;
 const int   THICK_MAX     = 10;
 const int   THICK_CONFIRM = 20;
-const float AMBIG_DIFF  = 1000.0;
-const unsigned long STUB_CORNER_MS = 100;
+const float AMBIG_DIFF  = 2800.0;  // v15h: larger = square/box + short triangle stubs treated as bar/ignore
+const unsigned long STUB_CORNER_MS = 300;       // corner side is remembered this long (was 100)
 #define BLACK_THRESH (cfg.blackTh)
 
 #define ERR_FILTER (cfg.errF)
@@ -280,13 +261,17 @@ const float AW_KP_SCALE  = 0.70f;
 #define LOCK_JUMP     ((float)cfg.lockJump)
 #define LOCK_HOLD_MS  ((unsigned long)cfg.lockHold)     // 0 = OFF
 #define FORK_SLEW     ((float)cfg.forkSlew)
-const float LOCK_SLEW = 500.0f;                         // max line position change per loop
-const unsigned long LOST_DEBOUNCE_MS = 12;              // shorter dropout = keep driving (line position keeps moving with its last speed)
+const float LOCK_SLEW = 140.0f;                         // v15h: tighter max line jump (harder through square-box / triangle stubs)
+const unsigned long LOST_DEBOUNCE_MS = 25;              // dashed gaps: keep driving briefly before gap/corner logic
 const unsigned long LOCK_TURBO_OUT_MS = 15;             // line lock rejecting a jump this long = leave turbo (slower, safer)
 
 const int JUNCTION_SPEED = 120;
 const unsigned long CHECK_SLOW_MS = 250;
 const unsigned long CHECK_RAMP_MS = 400;
+
+// CENTER 3-way boost: when Priority=CENTER and lines seen L+C+R, push through on center
+const int CENTER_BOOST_ADD = 18;                    // base+18 while cutting the junction (100→118)
+const unsigned long CENTER_BOOST_MS = 180;          // boost duration after 3-way is seen
 
 // finish
 #define STOP_AT_END (cfg.stopEnd != 0)
@@ -402,6 +387,8 @@ float corrT = 0;
 unsigned long lockSince = 0;
 float lockVel = 0;                       // filtered line speed (position change per loop) -> predicts where the line is next
 bool  forkNow = false;
+bool  threeWayNow = false;               // L+C+R lines visible this loop (for CENTER boost)
+unsigned long centerBoostUntil = 0;      // Priority CENTER: speed boost through 3-way junction
 int   turnSoft = 0;                      // 0 hard pivot, 1 soft corner turn, 2 soft branch arc
 unsigned long awUntil = 0;
 unsigned long awWinStart = 0;
@@ -422,15 +409,7 @@ uint16_t maxV[NUM_SENSORS];
 bool calibrated = false;
 
 // =====================================================================
-//  LOOP PASS
-//  loopAcc  : estimated heading change in degrees (+ = turning right), from the wheel command.
-//  lEv[]    : memory. Every side line (stub / fork) seen while turning is stored with the heading
-//             at which it appeared and the side it is on.
-//  loopMode : the robot has turned LOOP_DEG in one direction = it is going around a loop.
-//             From now on a remembered side line is taken when the robot is one full circle
-//             later at the same place (+-LOOP_WIN_DEG). Everything else: Priority side, or if
-//             Priority is CENTER the OUTER side of the circle. T / + bars are taken too.
-//  The exit is "done" when the robot starts the turn onto the side line (loopDone).
+//  LOOP PASS (switched off while SIMPLE_TRACK = 1)
 // =====================================================================
 struct LoopEv { float acc; int8_t side; };
 LoopEv lEv[LOOP_MAX_EV];
@@ -443,9 +422,13 @@ uint16_t loopsPassed = 0;
 bool  sideNow = false;                   // set by readLine: a side line is under the sensors
 int   sideDir = 0;                       // ... on this side (-1 left / +1 right)
 
+unsigned long forceRightUntil = 0;                   // fish/Y fork: auto force Priority RIGHT for a short time
+const unsigned long FORCE_RIGHT_MS = 380;            // how long the forced RIGHT stays active after the fork is seen
+
 int prioDir() {
                            // -1 left, +1 right, 0 center
   int base = 0;
+  if (millis() < forceRightUntil) return 1;          // fish/Y fork auto RIGHT
   if (cfg.priority == PRIO_LEFT)  base = -1;
   if (cfg.priority == PRIO_RIGHT) base = 1;
   if (loopMode) {
@@ -469,6 +452,7 @@ void loopDone(unsigned long ms) {
 }
 
 void loopUpdate(unsigned long ms) {
+  if (SIMPLE_TRACK) return;                              // no loops on this track
   static unsigned long lastMs = 0;
   unsigned long dt = ms - lastMs;
   lastMs = ms;
@@ -687,15 +671,37 @@ void scanButtons() {
   uint32_t now = millis();
   for (uint8_t i = 0; i < 5; i++) {
     ev[i] = false;
-    bool d = !digitalRead(btnPins[i]);
-    if (d != prevDown[i]) {
-      if (now - lastEdge[i] < 30) continue;
-      lastEdge[i] = now;
-      prevDown[i] = d;
-      if (d) { ev[i] = true; nextFire[i] = now + 400; }
-    } else if (d && now >= nextFire[i]) {
-      ev[i] = true;
-      nextFire[i] = now + 100;
+
+    // LEFT button (index 1 = B_LEFT) gets EXTRA aggressive reading for weak/sticky switch
+    bool d;
+    if (i == B_LEFT) {
+      // 4-sample majority + almost no debounce so weak/sticky left always registers
+      uint8_t lows = 0;
+      for (uint8_t s = 0; s < 4; s++) {
+        if (!digitalRead(btnPins[i])) lows++;
+        delayMicroseconds(30);
+      }
+      d = (lows >= 2);                   // at least 2 of 4 samples low = pressed
+      if (d != prevDown[i]) {
+        if (now - lastEdge[i] < 3) continue;   // only 3 ms filter for left
+        lastEdge[i] = now;
+        prevDown[i] = d;
+        if (d) { ev[i] = true; nextFire[i] = now + 220; }
+      } else if (d && now >= nextFire[i]) {
+        ev[i] = true;
+        nextFire[i] = now + 70;          // faster repeat on left
+      }
+    } else {
+      d = !digitalRead(btnPins[i]);
+      if (d != prevDown[i]) {
+        if (now - lastEdge[i] < 15) continue;
+        lastEdge[i] = now;
+        prevDown[i] = d;
+        if (d) { ev[i] = true; nextFire[i] = now + 350; }
+      } else if (d && now >= nextFire[i]) {
+        ev[i] = true;
+        nextFire[i] = now + 100;
+      }
     }
   }
 }
@@ -750,7 +756,7 @@ uint32_t calcCrc(const SaveData &d) {
   return c;
 }
 
-const uint32_t SAVE_MAGIC = 0x4C465900u + NUM_SENSORS;
+const uint32_t SAVE_MAGIC = 0x4C466000u + NUM_SENSORS;   // v15k: CENTER 3-way speed boost + stopEnd ON
 
 static uint32_t flashBase   = 0;
 static uint32_t flashSector = 0;
@@ -846,8 +852,8 @@ bool loadAll() {
   if (cfg.tbExit < cfg.tbErr + 100 || cfg.tbExit > 2500) cfg.tbExit = 1000;
   if (cfg.baseEnd < 5 || cfg.baseEnd > 90) cfg.baseEnd = 30;
   if (cfg.minStart < cfg.baseEnd + 5 || cfg.minStart > 100) cfg.minStart = 60;
-  if (cfg.lockJump < 600 || cfg.lockJump > 3000) cfg.lockJump = 1100;
-  if (cfg.lockHold > 200) cfg.lockHold = 60;
+  if (cfg.lockJump < 600 || cfg.lockJump > 3000) cfg.lockJump = 2000;
+  if (cfg.lockHold > 200) cfg.lockHold = 90;
   if (cfg.forkSlew < 50 || cfg.forkSlew > 1000) cfg.forkSlew = 200;
   if (!(cfg.kpT >= 0 && cfg.kpT <= 0.2f)) cfg.kpT = 0.016f;
   if (!(cfg.kdT >= 0 && cfg.kdT <= 5.0f)) cfg.kdT = 0.90f;
@@ -855,9 +861,9 @@ bool loadAll() {
   if (cfg.awOn > 1) cfg.awOn = 1;
   if (cfg.awCut < 0 || cfg.awCut > 120) cfg.awCut = 40;
   if (cfg.awHold < 100 || cfg.awHold > 2000) cfg.awHold = 600;
-  if (cfg.base < 40 || cfg.base > 255) cfg.base = 180;
-  if (cfg.minSpd < 30 || cfg.minSpd > 255) cfg.minSpd = 150;
-  if (cfg.maxSpd < 60 || cfg.maxSpd > 255) cfg.maxSpd = 255;
+  if (cfg.base < 40 || cfg.base > 255) cfg.base = 170;
+  if (cfg.minSpd < 30 || cfg.minSpd > 255) cfg.minSpd = 120;
+  if (cfg.maxSpd < 60 || cfg.maxSpd > 255) cfg.maxSpd = 230;
   fixSpeeds();                                       // Min <= Base <= Max
   memcpy(minV, d.minV, sizeof(minV));
   memcpy(maxV, d.maxV, sizeof(maxV));
@@ -1090,22 +1096,22 @@ bool findLine() {
 //  Line logic
 // =====================================================================
 
-// ---------- JUNCTION LOCK (Y / diamond / side branches): follow the menu Priority ----------
+// ---------- JUNCTION LOCK (Y / diamond / square-box / side branches): follow the menu Priority ----------
 const int   JCT_CONFIRM       = 2;                 // loops a junction must be seen
-const unsigned long JCT_HOLD_MS = 80;              // stay locked this long after it was last seen
-const float JCT_WINDOW        = STEP * 2.6f;       // CENTER: black farther than this from the line is ignored
-const float JCT_STEP_CENTER   = 90.0f;             // CENTER: max line position change per loop
+const unsigned long JCT_HOLD_MS = 100;             // v15h: stay locked a bit longer after last seen
+const float JCT_WINDOW        = STEP * 1.2f;       // v15h: even tighter CENTER – ignore square/box + triangle stubs
+const float JCT_STEP_CENTER   = 25.0f;             // v15h: smaller steps – hold main straight line harder
 const float JCT_STEP_SIDE     = 220.0f;            // LEFT / RIGHT: max change per loop
 int jctCnt = 0;
 unsigned long jctUntil = 0;
 // memory of the last junction: used when the line ends right after it (T / Y end)
-const unsigned long JCT_MEMORY_MS   = 250;
-const unsigned long JCT_STRAIGHT_MS = 150;         // CENTER: go at least this long straight before searching
+const unsigned long JCT_MEMORY_MS   = 280;
+const unsigned long JCT_STRAIGHT_MS = 220;         // v15h: CENTER holds straight longer before searching
 unsigned long jctSeenMs = 0, prioSeenMs = 0;
 int  jctExtra = 0;                                 // extra path seen only on this side (-1 left / +1 right)
 bool gapFromJct = false;
-// STRICT T IGNORE: if the line goes on straight ahead, bars / side roads / illusions are ignored
-const unsigned long TG_MAX_MS = 150;               // longer than this = a curve, not a bar
+// STRICT T IGNORE: if the line goes on straight ahead, bars / side boxes / roads are ignored
+const unsigned long TG_MAX_MS = 480;               // v15h: much longer = harder ignore of square-box / T bars
 float tgHeading = 0, tgWidth = 0;                  // line position / width before the junction
 bool  tgValid = false, tgBlocked = false;
 unsigned long tgUntil = 0, tgStart = 0;
@@ -1157,6 +1163,7 @@ void readLine() {
 
   stubWide = false;
   stubDir = 0;
+  threeWayNow = false;
   branchEdge = 0;
   forkNow = false;
   sideNow = false;
@@ -1168,7 +1175,7 @@ void readLine() {
   // ---- INVERTED ZONE: white line on black background (menu: Gap/T/Zone > White zone) ----
   {
     int ga = -1, gb = -1;
-    if (cfg.invOn && count >= INV_MIN_BLACK && count < NUM_SENSORS) {
+    if (cfg.invOn && !SIMPLE_TRACK && count >= INV_MIN_BLACK && count < NUM_SENSORS) {
       float iref = haveRef ? error : 0.0;
       float bestD = 1e9;
       int i = 0;
@@ -1269,17 +1276,36 @@ void readLine() {
       }
     }
 
-    // Y-fork (left + right path) -> follow priority side. Not when one blob holds the old line (T / +).
+    // Y-fork (left + right path) -> follow priority side.
+    // ESP-style: if center still holds the main line under IGNORE → never take a side fork (T / box / stub).
     bool forkPicked = false;
-    if (pd != 0 && nB >= 2 && blobLeft && blobRight && !(IGNORE_T_JUNCTION && ref >= weights[bestA] && ref <= weights[bestB])) {
-      if (pd < 0) { bestA = bA[0];      bestB = bB[0]; }
-      else        { bestA = bA[nB - 1]; bestB = bB[nB - 1]; }
-      lastStubDir = pd;
-      lastStubMs = millis();
-      forkPicked = true;
-      forkNow = true;
-      sideNow = true;
-      sideDir = -pd;                                // the path that was NOT taken (loop memory)
+    {
+      int cBits = 0;
+      for (int k = 5; k <= 10; k++) if (m & (1u << k)) cBits++;
+      bool centerHolds = (cBits >= 3);
+      if (nB >= 2 && blobLeft && blobRight && centerHolds) threeWayNow = true;  // L+C+R for CENTER boost
+      bool ignoreFork = IGNORE_T_JUNCTION && (centerHolds || (ref >= weights[bestA] && ref <= weights[bestB]));
+      if (pd != 0 && nB >= 2 && blobLeft && blobRight && !ignoreFork) {
+        if (pd < 0) { bestA = bA[0];      bestB = bB[0]; }
+        else        { bestA = bA[nB - 1]; bestB = bB[nB - 1]; }
+        lastStubDir = pd;
+        lastStubMs = millis();
+        forkPicked = true;
+        forkNow = true;
+        sideNow = true;
+        sideDir = -pd;                              // the path that was NOT taken (loop memory)
+      }
+    }
+    // ONLY the compact fish / infinity shape (blue mark) forces RIGHT.
+    // Normal open Y-forks and triangle stubs do NOT trigger this.
+    // Conditions: both sides present + overall span not too wide (fish is local) + main line still near center.
+    if (nB >= 2 && blobLeft && blobRight) {
+      int span = bB[nB - 1] - bA[0] + 1;
+      bool compactFish = (span >= 6 && span <= 12);          // fish is local, not a long bar
+      bool centerAlive  = (ref > weights[3] && ref < weights[NUM_SENSORS - 4]);
+      if (compactFish && centerAlive) {
+        forceRightUntil = millis() + FORCE_RIGHT_MS;
+      }
     }
 
     // 2) where is the REAL line inside that blob
@@ -1311,7 +1337,28 @@ void readLine() {
       stubWide = true;                              // line + stub / tick / crossing
       float dA = fabsf(pa - ref);
       float dB = fabsf(pb - ref);
-      if (fabsf(dA - dB) < AMBIG_DIFF) {
+
+      // ---- ESP-style CENTER-CONTINUES hard ignore (v15i) ----
+      // ESP: only enter junction when wide+edge AND center is NOT solid.
+      // Here: if middle sensors still see the line, force hold center (ignore side box/T/stub).
+      int centerBits = 0;
+      for (int k = 5; k <= 10; k++) if (m & (1u << k)) centerBits++;   // 6 middle sensors of 16
+      bool centerContinues = (centerBits >= 3) && (ref > weights[4] && ref < weights[NUM_SENSORS - 5]);
+
+      // 3-way (L + C + R): left edge path + center + right edge path
+      // used for CENTER priority speed boost through the junction
+      if ((blobLeft || bestA <= 2) && (blobRight || bestB >= NUM_SENSORS - 3) && centerBits >= 3)
+        threeWayNow = true;
+
+      if (IGNORE_T_JUNCTION && centerContinues) {
+        // main line still under center → ignore yellow box / T bar / side stub completely
+        c = ref;
+        lastBarMs = millis();
+        stubDir = 0;
+        branchEdge = 0;
+        branchPending = false;
+        forkNow = false;
+      } else if (fabsf(dA - dB) < AMBIG_DIFF) {
         if (IGNORE_T_JUNCTION) {
           c = ref;                                  // T / + bar: ignore both sides
           lastBarMs = millis();
@@ -1364,8 +1411,8 @@ void readLine() {
       lockVel = 0;
     }
 
-    // ---- JUNCTION LOCK ----
-    if (haveRef && armed && mode == M_PID) {
+    // ---- JUNCTION LOCK (off on a simple track) ----
+    if (haveRef && armed && mode == M_PID && !SIMPLE_TRACK) {
       unsigned long nm = millis();
       int realBlobs = 0;
       for (int k = 0; k < nB; k++) if (bB[k] > bA[k]) realBlobs++;
@@ -1380,7 +1427,7 @@ void readLine() {
             if (weights[k] < ref - JCT_WINDOW) xl = true;
             if (weights[k] > ref + JCT_WINDOW) xr = true;
           }
-          if (xl != xr) jctExtra = xl ? -1 : 1;
+          jctExtra = (xl != xr) ? (xl ? -1 : 1) : 0;
           if ((cfg.priority == PRIO_LEFT && xl) || (cfg.priority == PRIO_RIGHT && xr)) prioSeenMs = nm;
         }
       } else {
@@ -1418,9 +1465,12 @@ void readLine() {
       }
     }
 
-    // ---- STRICT T IGNORE (overrides Priority while there is a line straight ahead) ----
+    // ---- STRICT T IGNORE (off on a simple track; only when IGNORE_T_JUNCTION) ----
     //  a crossing bar is passed at full speed (no forkNow here)
-    if (haveRef && armed && mode == M_PID) {
+    //  forkPicked: Priority already chose the arm — do not pull back to center
+    if (haveRef && armed && mode == M_PID && !SIMPLE_TRACK && IGNORE_T_JUNCTION && forkPicked) {
+      tgHeading = c; tgBlocked = true; tgUntil = 0;     // fork: Priority decides
+    } else if (haveRef && armed && mode == M_PID && !SIMPLE_TRACK && IGNORE_T_JUNCTION) {
       unsigned long nm = millis();
       int wideAt = (tgWidth > 0) ? min((int)(tgWidth + 0.5f) + 2, LINE_W_MAX + 1) : LINE_W_MAX + 1;
       int realBlobs = 0;
@@ -1441,7 +1491,14 @@ void readLine() {
         }
       }
 
-      bool active = tgValid && !tgBlocked && (junction || nm < tgUntil) && (thin || bar);
+      // one-sided stub on the Priority side is taken as a branch (not ignored)
+      bool takeBranch = false;
+      if (bar && cfg.priority != PRIO_CENTER) {
+        bool bl = weights[barA] < tgHeading - STEP * 3.0f;
+        bool br = weights[barB] > tgHeading + STEP * 3.0f;
+        takeBranch = (cfg.priority == PRIO_LEFT) ? (bl && !br) : (br && !bl);
+      }
+      bool active = tgValid && !tgBlocked && (junction || nm < tgUntil) && (thin || bar) && !takeBranch;
       if (active && junction) {
         if (nm >= tgUntil) tgStart = nm;
         tgUntil = nm + JCT_HOLD_MS;
@@ -1450,7 +1507,7 @@ void readLine() {
 
       if (active) {
         float target = thin ? thinPos : tgHeading;
-        c = ref + constrain(target - ref, -60.0f, 60.0f);
+        c = ref + constrain(target - ref, -45.0f, 45.0f);   // v15h: tighter pull to straight through box/T
         if (bar) {
           bool xl = weights[barA] < tgHeading - STEP * 3.0f;
           bool xr = weights[barB] > tgHeading + STEP * 3.0f;
@@ -1459,6 +1516,7 @@ void readLine() {
         stubDir = 0; branchEdge = 0; branchPending = false;
         lastStubMs = 0; prioSeenMs = 0;
         lockVel = 0; lockSince = 0;
+        forkNow = false;                    // ignored bar/box must not slow the robot
       } else if (!junction && nm >= tgUntil) {      // clean line: remember position and width
         if (!tgValid) { tgHeading = c; tgValid = true; }
         else tgHeading += 0.07f * (c - tgHeading);
@@ -1466,7 +1524,7 @@ void readLine() {
         if (wn <= LINE_W_MAX) tgWidth = (tgWidth > 0) ? tgWidth + 0.05f * (wn - tgWidth) : wn;
       }
       if (tgBlocked) tgHeading = c;                 // follow the curve again
-    } else {
+    } else if (!(haveRef && armed && mode == M_PID && !SIMPLE_TRACK && IGNORE_T_JUNCTION && forkPicked)) {
       tgValid = false;
     }
 
@@ -1572,6 +1630,8 @@ void updateHardness(unsigned long ms) {
   }
 }
 
+bool raceDrive(unsigned long ms, float derivT);
+
 void runPID(unsigned long ms) {
   calculatePID();
   updateHardness(ms);
@@ -1588,6 +1648,8 @@ void runPID(unsigned long ms) {
     drive(-cfg.sbPwr, -cfg.sbPwr);
     return;
   }
+
+  if (raceDrive(ms, derivT)) return;
 
   // ---- TURBO: straight line = MAX speed with gentle PD ----
   // starts after STRAIGHT_MS of straight line, stops only above TURBO_EXIT_ERR (hysteresis)
@@ -1680,6 +1742,11 @@ void runPID(unsigned long ms) {
   int targetBase = BASE_SPEED - (int)((BASE_SPEED - MIN_SPEED) * kk);
   if (ms < slowUntil && targetBase > JUNCTION_SPEED) targetBase = JUNCTION_SPEED;
   if (targetBase < MIN_SPEED) targetBase = MIN_SPEED;
+
+  // CENTER 3-way boost: push through L+C+R junction on the center line (less side-path risk)
+  if (cfg.priority == PRIO_CENTER && ms < centerBoostUntil && !turboOn) {
+    targetBase = min(targetBase + CENTER_BOOST_ADD, MAX_SPEED);
+  }
 
   if (targetBase < currentBase) {
     int drop = currentBase - targetBase;
@@ -1778,14 +1845,19 @@ void handlePID(unsigned long ms) {
     float hardBefore = hardness;
     markHard(1.0);
 
-    // line ended right after a T bar: go straight first, turn only if nothing is ahead
+    // line ended right after a T bar: LEFT/RIGHT Priority turns at once; CENTER goes straight first
     gapFromJct = false;
     if (armed && barSeenMs != 0 && ms - barSeenMs < JCT_MEMORY_MS) {
       turboOn = false; straightSince = 0;
       int d = (barSide != 0) ? barSide : prioDir();
       if (d != 0) lastDirection = d;
-      gapK = 0; gapFromJct = true; cornerBrakeUntil = 0;
       barSeenMs = 0;
+      if (d != 0 && cfg.priority != PRIO_CENTER) {
+        cornerBrakeUntil = (currentBase - MIN_SPEED >= CORNER_BRAKE_MIN_DROP) ? ms + CORNER_BRAKE_MS : 0;
+        mode = M_CORNER;
+        return;
+      }
+      gapK = 0; gapFromJct = true; cornerBrakeUntil = 0;
       mode = M_GAP;
       return;
     }
@@ -1851,6 +1923,11 @@ void handlePID(unsigned long ms) {
 
   lastSeenMs = ms;
 
+  if (SIMPLE_TRACK && stubWide && stubDir != 0) {   // corner arm seen: leave turbo and slow down before the corner
+    turboOn = false; straightSince = 0;
+    markHard(0.6);
+  }
+
   if (forkNow) {                        // Y-fork: slow down and take the chosen side smoothly
     if (loopMode) loopDone(ms);         // fork taken while in a loop = loop exit
     markHard(0.6);
@@ -1872,7 +1949,15 @@ void handlePID(unsigned long ms) {
     }
   }
 
-  if (armed && isFinishPattern() && wideStart != 0 && (ms - wideStart) >= FINISH_SLOW_MS) {
+  // CENTER priority + 3-way (L+C+R): arm brief speed boost to cut through on center line
+  if (armed && threeWayNow && cfg.priority == PRIO_CENTER && prioDir() == 0) {
+    centerBoostUntil = ms + CENTER_BOOST_MS;
+  }
+
+  // Thick black bar / finish-box pattern:
+  // - if Stop at end = ON  → slow to junction speed (and later stop in checkFinish)
+  // - if Stop at end = OFF → ignore (keep normal PID / turbo) so robot passes the marked black rectangle smoothly
+  if (STOP_AT_END && armed && isFinishPattern() && wideStart != 0 && (ms - wideStart) >= FINISH_SLOW_MS) {
     setMotors(JUNCTION_SPEED, JUNCTION_SPEED, false);
     currentBase = JUNCTION_SPEED;
     markHard(0.5);
@@ -2074,12 +2159,13 @@ void resetRunState() {
   thickCand = 0; thickCnt = 0;
   straightSince = 0; straightLastMs = 0;
   turboOn = false; corrT = 0; lockSince = 0; lockVel = 0; forkNow = false; turnSoft = 0;
+  threeWayNow = false; centerBoostUntil = 0;
   awUntil = 0; awWinStart = 0; awCount = 0; awSign = 0; awHitsRun = 0;
   backStart = 0; backFoundMs = 0;
   lastSeenMs = 0; backTurn = 0; resumeSince = 0;
   loopReset(); loopCoolUntil = 0; loopCalmMs = 0; lEvLastMs = 0; loopsPassed = 0;
   sideNow = false; sideDir = 0;
-  jctCnt = 0; jctUntil = 0;
+  jctCnt = 0; jctUntil = 0; forceRightUntil = 0;
   jctSeenMs = 0; prioSeenMs = 0; jctExtra = 0; gapFromJct = false;
   tgHeading = 0; tgWidth = 0; tgValid = false; tgBlocked = false; tgUntil = 0; tgStart = 0; barSeenMs = 0; barSide = 0;
   setLineWidth(4);
@@ -2111,6 +2197,164 @@ void drawTimer(uint32_t elapsedMs, bool finished, bool lost = false) {
   if (lost || finished) oled.print("OK = menu");
   else                  oled.print("min : sec . 1/100");
   oled.display();
+}
+
+// =====================================================================
+//  race.h  -  live run timer + learning lap + Fibonacci speed ramp
+// =====================================================================
+
+// ---------------- Menu values (RAM) ----------------
+uint8_t raceMode  = 0;       // 0 OFF, 1 LEARN, 2 RACE
+int     raceStart = 100;     // learn / corner approach speed
+int     raceBrake = 35;      // brake this early before a learned corner (x1000 distance units)
+const char *const raceNames[3] = {"OFF", "LEARN", "RACE"};
+
+const unsigned long FIB_MS  = 30;   // time between two ramp steps
+const int           FIB_CAP = 21;   // biggest single step
+
+// ---------------- Track map (RAM only) ----------------
+struct Seg { int8_t dir; uint32_t len; };   // straight of 'len', then a corner: -1 L, +1 R, 0 finish
+const int MAX_SEG = 64;
+Seg  seg[MAX_SEG];
+int  nSeg = 0, segIdx = 0;
+bool mapReady = false, raceBad = false, inCorner = false;
+uint32_t segDist = 0;
+static unsigned long raceLastMs = 0, calmFrom = 0, fibLast = 0;
+static int sharpCnt = 0, raceSpd = 0, fibA = 1, fibB = 1;
+
+void raceStartRun() {
+  segIdx = 0; segDist = 0;
+  inCorner = false; raceBad = false;
+  sharpCnt = 0; calmFrom = 0; fibA = fibB = 1;
+  raceSpd = raceStart;
+  raceLastMs = millis();
+  if (raceMode == 1) { nSeg = 0; mapReady = false; }
+}
+
+static void raceCorner(int8_t dir) {
+  if (raceMode == 1) {
+    if (nSeg < MAX_SEG - 1) { seg[nSeg].dir = dir; seg[nSeg].len = segDist; nSeg++; }
+    else raceBad = true;
+  } else if (mapReady && segIdx < nSeg) {
+    // wrong side, or far too early = map does not match any more
+    if (seg[segIdx].dir != dir || segDist < seg[segIdx].len / 2) raceBad = true;
+    segIdx++;
+  }
+}
+
+// call once per loop, after the mode handlers
+void raceUpdate(unsigned long ms) {
+  unsigned long dt = ms - raceLastMs;
+  raceLastMs = ms;
+  if (dt > 20) dt = 20;
+  if (raceMode == 0) return;
+  if (mode == M_UTURN || mode == M_BACK || mode == M_TURN) { raceBad = true; return; }
+
+  if (!inCorner) {
+    int pwm = (curLeft + curRight) / 2 - 30;           // ~30 PWM = wheels do not move
+    if (pwm > 0) segDist += (uint32_t)pwm * dt;
+
+    bool sharp = (mode == M_PID && lineFound && fabsf(smoothError) >= 2000.0f);
+    sharpCnt = sharp ? sharpCnt + 1 : 0;
+    if (mode == M_CORNER || sharpCnt >= 3) {
+      int d = (mode == M_CORNER) ? lastDirection : ((smoothError < 0) ? -1 : 1);
+      raceCorner(d < 0 ? -1 : 1);
+      inCorner = true;
+      calmFrom = 0; sharpCnt = 0;
+    }
+  } else {                                             // corner ends after 80 ms centred
+    if (mode == M_PID && lineFound && fabsf(smoothError) < 600.0f) {
+      if (calmFrom == 0) calmFrom = ms;
+      if (ms - calmFrom >= 80) { inCorner = false; segDist = 0; }
+    } else calmFrom = 0;
+  }
+}
+
+// drives LEARN / RACE. false = let the normal code drive
+bool raceDrive(unsigned long ms, float derivT) {
+  if (raceMode == 0 || fabsf(smoothError) >= SHARP_ERR) return false;
+
+  bool boost = raceMode == 2 && mapReady && !raceBad && !inCorner && segIdx < nSeg &&
+               fabsf(smoothError) < 800.0f && fabsf(derivative) < 300.0f &&
+               !(stubWide && stubDir != 0);
+  if (boost && seg[segIdx].dir != 0 &&
+      segDist + (uint32_t)raceBrake * 1000UL >= seg[segIdx].len) boost = false;
+
+  if (boost) {                                         // 100,101,102,104,107,112,120,133,154...
+    if (ms - fibLast >= FIB_MS) {
+      fibLast = ms;
+      raceSpd = min(MAX_SPEED, raceSpd + min(fibA, FIB_CAP));
+      int next = min(fibA + fibB, 1000);
+      fibA = fibB; fibB = next;
+    }
+  } else {
+    fibA = fibB = 1;
+    raceSpd = max(raceStart, raceSpd - DECEL_STEP);
+  }
+
+  turboOn = false;
+  currentBase = raceSpd;
+  bool fast = raceSpd > raceStart + 15;
+  float c = fast ? constrain(cfg.kpT * smoothError + cfg.kdT * derivT, -90.0f, 90.0f) : correction;
+  int top = fast ? raceSpd : MAX_SPEED;
+  setMotors(constrain(raceSpd + (int)c, INNER_MIN, top),
+            constrain(raceSpd - (int)c, INNER_MIN, top));
+  return true;
+}
+
+// call once when the run is over
+void raceEndRun(bool finished, bool lost) {
+  if (raceMode == 0) return;
+  char s[22];
+  if (raceMode == 1) {
+    if (lost || raceBad || nSeg == 0) {
+      message("LEARN FAILED", "Run it again", 1800);
+    } else {
+      if (finished) { seg[nSeg].dir = 0; seg[nSeg].len = segDist; nSeg++; }
+      mapReady = true;
+      raceMode = 2;
+      int n = 0;
+      for (; n < nSeg && n < 20; n++) s[n] = seg[n].dir < 0 ? 'L' : (seg[n].dir > 0 ? 'R' : 'S');
+      s[n] = 0;
+      message("LEARNED -> RACE", s, 2500);
+    }
+  } else if (raceBad) {
+    message("MAP MISMATCH", "Learn again", 1800);
+  }
+  resyncButtons();
+}
+
+// ---------------- Live timer without blocking the loop ----------------
+// sends only 16 bytes of the OLED per loop (under 1 ms at 400 kHz)
+void timerTick(uint32_t elapsed) {
+  static int chunk = -1;
+  static uint32_t last = 0;
+  if (chunk < 0) {
+    if (millis() - last < 100) return;
+    last = millis();
+    char b[16];
+    fmtTime(elapsed, b, sizeof(b));
+    oled.fillRect(0, 24, 128, 24, SSD1306_BLACK);
+    oled.setTextColor(SSD1306_WHITE);
+    oled.setTextSize(2);
+    oled.setCursor(10, 28);
+    oled.print(b);
+    oled.setTextSize(1);
+    chunk = 0;
+    return;
+  }
+  uint8_t page = 3 + chunk / 6;                       // pages 3..5, 6 chunks of 16 columns
+  uint8_t col  = 10 + (chunk % 6) * 16;
+  Wire.beginTransmission(0x3C);
+  Wire.write((uint8_t)0x00);
+  Wire.write((uint8_t)0x21); Wire.write(col);  Wire.write((uint8_t)(col + 15));
+  Wire.write((uint8_t)0x22); Wire.write(page); Wire.write(page);
+  Wire.endTransmission();
+  Wire.beginTransmission(0x3C);
+  Wire.write((uint8_t)0x40);
+  Wire.write(oled.getBuffer() + page * 128 + col, 16);
+  Wire.endTransmission();
+  if (++chunk >= 18) chunk = -1;
 }
 
 // ---------------- Lap counter / best time (RAM only) ----------------
@@ -2238,6 +2482,7 @@ void runRobot() {
   }
 
   resetRunState();
+  raceStartRun();
   botStopped = false;
   rs = RunStats();
   logReset();
@@ -2278,6 +2523,7 @@ void runRobot() {
     }
 
     if (!timerFrozen) logSample();
+    raceUpdate(ms);
 
     // run report counters
     if (mode != prevMode) {
@@ -2300,7 +2546,7 @@ void runRobot() {
       timerFrozen = false;
       botStopped = false;
       pausedTotal += ms - pauseStartMs;
-      lastTimerDraw = 0;
+      drawTimer(ms - runStartMs - pausedTotal, false);
     }
     if (mode == M_END) break;
 
@@ -2312,12 +2558,7 @@ void runRobot() {
       drawTimer(frozenMs, false, true);
     }
 
-    // live timer (System menu): OLED redraw blocks the loop ~20 ms, so only when calm, never in turbo
-    if (cfg.liveTimer && !timerFrozen && ms - lastTimerDraw >= RUN_DISPLAY_MS &&
-        mode == M_PID && !turboOn && !loopMode && hardness < 0.15f && fabsf(smoothError) < CURVE_START) {
-      lastTimerDraw = ms;
-      drawTimer(ms - runStartMs - pausedTotal, false);
-    }
+    if (!timerFrozen) timerTick(ms - runStartMs - pausedTotal);
 
     uint32_t usedUs = micros() - nowUs;
     rs.loops++;
@@ -2357,6 +2598,7 @@ void runRobot() {
     waitRelease(BTN_OK);
     resyncButtons();
   }
+  raceEndRun(finished, timerFrozen);
 }
 
 // ---------------- Menu (grouped sub-menus) ----------------
@@ -2385,6 +2627,9 @@ const char *const dirNames[2] = {"NORMAL", "FLIP"};
 
 const Item mainItems[] = {
   IT_ACT("RUN",          ACT_RUN),
+  {"Race mode",  K_U8, 0, &raceMode,  1, 0,  2,   0, "", raceNames},
+  {"Start spd",  K_I,  0, &raceStart, 5, 40, 255, 0, "", nullptr},
+  {"Brake dist", K_I,  0, &raceBrake, 5, 0,  300, 0, "", nullptr},
   IT_ACT("Calibrate",    ACT_CAL),
   IT_ACT("Reset calibration", ACT_CALRST),
   IT_ACT("Sensor view",  ACT_VIEW),
@@ -2450,7 +2695,7 @@ const Item sensItems[] = {
 const Item specItems[] = {
   IT_ACT("< Back",       ACT_BACK),
   IT_U16("Gap time",     gapMs,       10, 0,   1000, "ms"),
-  IT_INT("Gap speed",    gapSpd,      5,  60,  255,  ""),
+  IT_INT("Gap speed",    gapSpd,      5,  0,   255,  ""),
   IT_CHO("T/branch",     jmode,       1,  jNames),
   IT_CHO("Priority",     priority,    2,  prioNames),
   IT_CHO("White zone",   invOn,       1,  offOn),
