@@ -1,19 +1,51 @@
 // =====================================================================
-//  Venom LFR  -  CONTEST build (v15k, FINAL ROUND profile)
+//  Venom LFR  -  CONTEST build (v15n, FINAL ROUND profile)  + SIMPLE BUTTON LOGIC (same as the working test code)
 //  STM32F401 Black Pill | TB6612FNG | 16ch analog MUX | SSD1306 | 5 buttons
 //
-//  v15k (Final Round) - CENTER 3-way BOOST + tuned LOOP + T/box ignore + STOP:
-//   - Loop detection tuned: DEG 250, rate 3.7, leak 0.996 (more real-loop, less S false)
-//   - Priority CENTER + 3-way (L+C+R) → brief speed boost while locked on center
-//   - stopEnd = 1 (ON): ALL 16 sensors black → hard STOP (+20 mark)
-//   - ESP-style center-prefer + harder T-ignore for yellow box
-//   - SIMPLE_TRACK = 0 | T/branch = IGNORE | Priority = CENTER
-//   - Defaults: Base 160 / Min 110 / Max 220, gapMs 350
-//   - SAVE_MAGIC changed (v15k) -> new defaults; CALIBRATE once again
+//  v15n = v15m with a NEW USER-FRIENDLY MENU. Run logic, PID, sensors, flash layout: UNCHANGED.
 //
-//  MENU CHECKLIST before run (FINAL ROUND):
-//   Calibrate on THIS track paper  |  T/branch = IGNORE  |  Priority = CENTER
-//   White zone = OFF  |  Turbo = ON  |  Stop at end = ON  |  then RUN
+//  BUTTONS (v15n-b): rewritten to match the small test code that works on the right button (PA8)
+//   - pins: LEFT = PB14, RIGHT = PA8
+//   - read = plain digitalRead(pin) == LOW (INPUT_PULLUP). No 3-sample vote, no delayMicroseconds
+//   - debounce = 8 ms using timestamps (the loop never waits)
+//   - NO periodic pinMode re-init (that was a suspect for the PA8 glitch)
+//   - hold-repeat 350 ms / 80 ms
+//   - waitRelease(): no delay(), 2 s safety timeout (never hangs)
+//   - waitExitKey(): result / info screens close with OK or LEFT
+//   - every menu / screen handles LEFT, RIGHT and OK (see MENU KEYS)
+//   - USE_PWM_FREQ: set to 0 to skip analogWriteFrequency(20000) (test code does not have it)
+//
+//  NEW MENU (v15n):
+//   HOME screen (status: battery, calibration, priority, turbo ...)
+//        UP / DOWN = scroll (view only)   OK / RIGHT = main menu   LEFT = QUICK menu
+//   MAIN: RUN, Calibration, Track, Drive, Tools, Settings, SAVE (last)
+//     Track ..... Priority, T/branch, Gap, White zone, Finish / stop
+//     Drive ..... Presets, Speed, PID, Turbo, Turns, Brake, Stability, Race/Learn
+//     Tools ..... Sensor view, Motor test, Button test, Lap stats, Run report, Run graph, Battery info
+//     Settings .. Sensor, Motor, Start, Battery, Reset
+//   - a small dot at the LEFT of a row = this value (or something inside this group) is NOT saved yet
+//   - the title shows where you are:  Drive > Turbo
+//
+//  MENU KEYS (same in every menu):
+//   UP / DOWN    = move cursor (on edit screens: +10 / -10)
+//   RIGHT        = open group  /  value +
+//   LEFT         = value -     /  on a "< Back" or action row = go back  (on MAIN = home screen)
+//   OK           = open group / run action / next choice / big edit screen
+//
+//  v15m changes (kept):
+//   - ALL_BLACK_MS 70 -> 100 (crossing bars no longer cause a false stop)
+//   - ALL-BLACK stop is skipped inside a White zone (inverted zone)
+//   - bar / finish-slow block never SPEEDS UP the robot (min(JUNCTION_SPEED, currentBase))
+//   - OVERSHOOT GUARD: |error| large -> turbo off + MIN speed
+//   - turbo limited to BASE + 25 (no more jump to MAX)
+//   - earlier corner brake (drop 5, 60 ms), SPEED_CORNER_ERR 900
+//   - SAVE_MAGIC changed -> CALIBRATE + SAVE once again after upload
+//
+//  MENU CHECKLIST before run:
+//   Track 1: Priority = RIGHT | T/branch = IGNORE | White zone = OFF
+//   Track 2: White zone = ON  | T/branch = IGNORE
+//   (all of these are in: Track)
+//   Calibrate on THIS track paper | Turbo = ON | put the robot ON the line, then RUN
 // =====================================================================
 #include <Arduino.h>
 #include <Wire.h>
@@ -21,6 +53,8 @@
 #include <Adafruit_SSD1306.h>
 
 #define USE_FLASH_SAVE 1        // set 0 if flash save gives compile error
+#define FIND_LINE_SPIN 0        // 0 = NO spinning before the run (robot must be placed on the line)
+#define USE_PWM_FREQ   1        // 1 = analogWriteFrequency(20000). Set 0 if the RIGHT button (PA8 / TIM1) still misbehaves
 
 // ---------------- Pins ----------------
 #define PWMA PB6
@@ -63,24 +97,24 @@
 #define SPEED_TRACK 1
 // track has ONLY straight lines and 90 degree corners: junction / loop / bar / white-zone logic is OFF
 #define SIMPLE_TRACK 0
-const float SPEED_CORNER_ERR = 1200.0f;  // lost this far off-centre = corner (was 500: glare on a straight made it turn back)
+const float SPEED_CORNER_ERR = 900.0f;   // v15m: lost this far off-centre = corner
 // IGNORE (jmode 0): T / + bars never steer the robot. TAKE (jmode 1) and inside a loop they are taken like a branch.
 #define IGNORE_T_JUNCTION   (cfg.jmode == 0 && !loopMode)
+// HARD T IGNORE: 1 = in IGNORE mode a T / + bar is NEVER taken, never times out and never slows the robot early.
+//                0 = old v15m behaviour (set 0 to go back instantly)
+#define HARD_T_IGNORE 1
 
 // ---- LOOP PASS (tuned sensitivity) ----
-//  loop NEVER detected  → raise LOOP_DEG_PER_PWM_S  or  lower LOOP_DEG
-//  FALSE loops on S/curve → lower LOOP_DEG_PER_PWM_S or raise LOOP_DEG / stronger LEAK
-const float LOOP_DEG_PER_PWM_S = 3.7f;       // was 3.4: heading builds faster = more sensitive
-                                             //  = (Vmax_mm_s / 255) / wheelbase_mm * 57.3
-const float LOOP_DEG         = 250.0f;       // was 280: real loop triggers a bit sooner
-const float LOOP_ENTRY_DEG   = 35.0f;        // was 40: tighter entry side-line window
-const float LOOP_WIN_DEG     = 80.0f;        // was 70: wider exit match after ~360°
-const int   LOOP_STRAIGHT_PWM = 10;          // was 12: small wheel diffs still count as turning
-const float LOOP_LEAK        = 0.996f;       // was 0.997: more fade on pure straights (fewer S false-loops)
-const unsigned long LOOP_EV_GAP_MS     = 180;    // was 200: remember side lines a bit more often
-const unsigned long LOOP_CALM_MS       = 450;    // was 500: forget remembered sides sooner if calm
-const unsigned long LOOP_MODE_MAX_MS   = 3500;   // give up after this (stops endless circling)
-const unsigned long LOOP_COOL_MS       = 1200;   // was 1500: next loop allowed sooner after exit
+const float LOOP_DEG_PER_PWM_S = 3.7f;
+const float LOOP_DEG         = 250.0f;
+const float LOOP_ENTRY_DEG   = 35.0f;
+const float LOOP_WIN_DEG     = 80.0f;
+const int   LOOP_STRAIGHT_PWM = 10;
+const float LOOP_LEAK        = 0.996f;
+const unsigned long LOOP_EV_GAP_MS     = 180;
+const unsigned long LOOP_CALM_MS       = 450;
+const unsigned long LOOP_MODE_MAX_MS   = 3500;
+const unsigned long LOOP_COOL_MS       = 1200;
 const uint8_t LOOP_MAX_EV    = 6;
 
 // ---- junction priority ----
@@ -122,7 +156,7 @@ struct Settings {
   int   uturnSpd  = 120;
   int   blackTh   = 500;
   uint16_t finishMs = 100;
-  uint8_t  stopEnd  = 1;            // v15j FINAL: ON → all-black finish box STOP (+20 mark)
+  uint8_t  stopEnd  = 1;            // ON -> all-black finish box STOP
   int   gapSpd    = 120;
   uint8_t  invOn       = 0;
   uint8_t  invMinBlack = 10;
@@ -221,14 +255,14 @@ int         LINE_W_MAX  = 6;
 int         STUB_MIN_W  = 8;
 const int   THICK_MAX     = 10;
 const int   THICK_CONFIRM = 20;
-const float AMBIG_DIFF  = 2800.0;  // v15h: larger = square/box + short triangle stubs treated as bar/ignore
-const unsigned long STUB_CORNER_MS = 300;       // corner side is remembered this long (was 100)
+const float AMBIG_DIFF  = 2800.0;
+const unsigned long STUB_CORNER_MS = 300;
 #define BLACK_THRESH (cfg.blackTh)
 
 #define ERR_FILTER (cfg.errF)
 #define D_FILTER (cfg.dF)
 const float CORR_FILTER   = 0.50;
-const float CENTER_P      = 0.30f;   // gentle P inside the deadband (holds the line centred). 0 = old behaviour
+const float CENTER_P      = 0.30f;
 #define DEADBAND ((float)cfg.deadband)
 #define RAW_ERR_LIMIT ((float)cfg.rawErrLim)
 #define ACCEL_STEP (cfg.accel)
@@ -242,14 +276,18 @@ const int INNER_MIN    = 0;
 #define SHARP_INNER (cfg.sharpIn)
 const int   SHARP_DECEL = 15;
 
-// straight line = MAX speed (turbo), light curve = BASE, sharp / fork / corner = MIN
-#define STRAIGHT_ERR     (fmaxf((float)cfg.tbErr, (float)cfg.deadband + 60.0f))   // never below the PID deadband, else the robot can sit at the deadband edge and never reach turbo
+// straight line = turbo (limited to BASE + TURBO_ADD), light curve = BASE, sharp / fork / corner = MIN
+#define STRAIGHT_ERR     (fmaxf((float)cfg.tbErr, (float)cfg.deadband + 60.0f))
 #define STRAIGHT_MS      ((unsigned long)cfg.tbMs)
 #define HARD_BASE_END    ((float)cfg.baseEnd / 100.0f)
 #define HARD_MIN_START   ((float)cfg.minStart / 100.0f)
 #define TURBO_EXIT_ERR   ((float)cfg.tbExit)
 const float TURBO_HARD_IN   = 0.20f;
 const float TURBO_HARD_OUT  = 0.40f;
+const int   TURBO_ADD       = 25;       // v15m: turbo = base + 25 at most
+// v15m overshoot guard: line this far off-centre -> turbo off + MIN speed
+const float OVERSHOOT_SMOOTH = 1500.0f;
+const float OVERSHOOT_RAW    = 1800.0f;
 
 // anti-wobble: AW_FLIPS swings (> +-AW_MIN_ERR) inside AW_WINDOW_MS
 const float AW_MIN_ERR   = 150.0f;
@@ -261,25 +299,26 @@ const float AW_KP_SCALE  = 0.70f;
 #define LOCK_JUMP     ((float)cfg.lockJump)
 #define LOCK_HOLD_MS  ((unsigned long)cfg.lockHold)     // 0 = OFF
 #define FORK_SLEW     ((float)cfg.forkSlew)
-const float LOCK_SLEW = 140.0f;                         // v15h: tighter max line jump (harder through square-box / triangle stubs)
-const unsigned long LOST_DEBOUNCE_MS = 25;              // dashed gaps: keep driving briefly before gap/corner logic
-const unsigned long LOCK_TURBO_OUT_MS = 15;             // line lock rejecting a jump this long = leave turbo (slower, safer)
+const float LOCK_SLEW = 140.0f;
+const unsigned long LOST_DEBOUNCE_MS = 25;
+const unsigned long LOCK_TURBO_OUT_MS = 15;
 
 const int JUNCTION_SPEED = 120;
 const unsigned long CHECK_SLOW_MS = 250;
 const unsigned long CHECK_RAMP_MS = 400;
 
-// CENTER 3-way boost: when Priority=CENTER and lines seen L+C+R, push through on center
-const int CENTER_BOOST_ADD = 18;                    // base+18 while cutting the junction (100→118)
-const unsigned long CENTER_BOOST_MS = 180;          // boost duration after 3-way is seen
+// CENTER 3-way boost: only +5 on top of the current base speed, short, only when centred
+const int CENTER_BOOST_ADD = 5;                     // base + 5  (100 -> 105, 160 -> 165)
+const unsigned long CENTER_BOOST_MS = 120;          // boost duration after 3-way is seen
 
 // finish
 #define STOP_AT_END (cfg.stopEnd != 0)
 #define FINISH_COUNT ((int)cfg.finishCnt)
 #define FINISH_MS ((unsigned long)cfg.finishMs)
-const unsigned long FINISH_SLOW_MS = 40;         // finish pattern must last this long before the robot slows down (a crossing bar is shorter)
-const unsigned long RESUME_STABLE_MS = 80;       // stopped after LINE LOST: line must be seen this long (steady) before the robot drives again
-const unsigned long ALL_BLACK_MS = 80;          // all 16 sensors black (after armed) = stop
+// HARD T: a thin full-width T bar must not trigger the finish slow-down (finish box is much longer; stop is still FINISH_MS)
+const unsigned long FINISH_SLOW_MS = HARD_T_IGNORE ? 70 : 40;
+const unsigned long RESUME_STABLE_MS = 80;
+const unsigned long ALL_BLACK_MS = 100;         // v15m: all sensors black this long (after armed, outside white zone) = stop
 
 // side branch
 const int BRANCH_CONFIRM = 2;
@@ -288,7 +327,7 @@ const unsigned long BRANCH_PENDING_MAX_MS = 700;
 // inverted zone (white line on black)
 #define INV_MIN_BLACK ((int)cfg.invMinBlack)
 const int INV_GAP_MAX   = 5;
-const int INV_GAP_MIN   = 2;                 // a white line is >= 2 sensors wide; a 1-sensor white notch inside a bar is NOT a white line
+const int INV_GAP_MIN   = 2;
 const int INV_SIDE_MIN  = 3;
 const int INV_CONFIRM   = 2;
 #define INV_HOLD_MS ((unsigned long)cfg.invHold)
@@ -304,8 +343,8 @@ const float GAP_CURVE_HARD   = 0.30;
 #define PIVOT_SLOW (cfg.pivotSlow)
 #define UTURN_SPEED (cfg.uturnSpd)
 const unsigned long UTURN_MIN_MS = 150;
-const unsigned long CORNER_BRAKE_MS = 40;
-const int   CORNER_BRAKE_MIN_DROP = 20;
+const unsigned long CORNER_BRAKE_MS = 60;        // v15m: was 40
+const int   CORNER_BRAKE_MIN_DROP = 5;           // v15m: was 20
 const float GAP_ARC_MIN = 0.08;
 const float GAP_ARC_MAX = 0.45;
 const unsigned long BAR_END_MS = 150;
@@ -321,7 +360,6 @@ const int TURN_SPEED = 110;
 const unsigned long TURN_MAX_MS = 1200;
 
 const unsigned long LOOP_US = 3000;
-const unsigned long RUN_DISPLAY_MS = 400;
 
 const uint16_t M_EDGES  = 0x8001;
 const uint16_t M_CENTER = 0x03C0;
@@ -385,10 +423,10 @@ unsigned long straightLastMs = 0;
 bool  turboOn = false;
 float corrT = 0;
 unsigned long lockSince = 0;
-float lockVel = 0;                       // filtered line speed (position change per loop) -> predicts where the line is next
+float lockVel = 0;
 bool  forkNow = false;
 bool  threeWayNow = false;               // L+C+R lines visible this loop (for CENTER boost)
-unsigned long centerBoostUntil = 0;      // Priority CENTER: speed boost through 3-way junction
+unsigned long centerBoostUntil = 0;
 int   turnSoft = 0;                      // 0 hard pivot, 1 soft corner turn, 2 soft branch arc
 unsigned long awUntil = 0;
 unsigned long awWinStart = 0;
@@ -398,7 +436,7 @@ uint16_t awHitsRun = 0;
 unsigned long backStart = 0;
 unsigned long backFoundMs = 0;
 unsigned long lastSeenMs = 0;
-unsigned long resumeSince = 0;           // stopped-after-lost: time since a steady line was first seen
+unsigned long resumeSince = 0;
 uint8_t backTurn = 0;                    // 0 normal, 1 back-track first sweep, 2 opposite sweep
 
 // ---------------- Sensors ----------------
@@ -416,19 +454,18 @@ LoopEv lEv[LOOP_MAX_EV];
 uint8_t lEvN = 0;
 float loopAcc = 0;
 bool  loopMode = false;
-int   loopSgn = 1;                       // turning direction of the loop (+1 right / -1 left)
+int   loopSgn = 1;
 unsigned long loopStartMs = 0, loopCoolUntil = 0, loopCalmMs = 0, lEvLastMs = 0;
 uint16_t loopsPassed = 0;
-bool  sideNow = false;                   // set by readLine: a side line is under the sensors
-int   sideDir = 0;                       // ... on this side (-1 left / +1 right)
+bool  sideNow = false;
+int   sideDir = 0;
 
-unsigned long forceRightUntil = 0;                   // fish/Y fork: auto force Priority RIGHT for a short time
-const unsigned long FORCE_RIGHT_MS = 380;            // how long the forced RIGHT stays active after the fork is seen
+unsigned long forceRightUntil = 0;
+const unsigned long FORCE_RIGHT_MS = 380;
 
-int prioDir() {
-                           // -1 left, +1 right, 0 center
+int prioDir() {                          // -1 left, +1 right, 0 center
   int base = 0;
-  if (millis() < forceRightUntil) return 1;          // fish/Y fork auto RIGHT
+  if (millis() < forceRightUntil) return 1;
   if (cfg.priority == PRIO_LEFT)  base = -1;
   if (cfg.priority == PRIO_RIGHT) base = 1;
   if (loopMode) {
@@ -452,7 +489,7 @@ void loopDone(unsigned long ms) {
 }
 
 void loopUpdate(unsigned long ms) {
-  if (SIMPLE_TRACK) return;                              // no loops on this track
+  if (SIMPLE_TRACK) return;
   static unsigned long lastMs = 0;
   unsigned long dt = ms - lastMs;
   lastMs = ms;
@@ -613,7 +650,7 @@ void brakeHard() {                      // active brake (no delay, no standby)
   digitalWrite(BIN1, HIGH); digitalWrite(BIN2, HIGH); analogWrite(PWMB, 255);
 }
 
-// ----- SMART BRAKE: short reverse pulse before a sharp curve (menu Extras) -----
+// ----- SMART BRAKE: short reverse pulse before a sharp curve (menu Drive > Brake) -----
 unsigned long sbUntil = 0, sbCool = 0;
 
 bool smartBrakeStart(int drop, unsigned long ms) {
@@ -625,7 +662,7 @@ bool smartBrakeStart(int drop, unsigned long ms) {
   return true;
 }
 
-// ----- BATTERY monitor (menu Extras) -----
+// ----- BATTERY monitor (menu Settings > Battery) -----
 float batV = 0;
 int   batPct = 0;
 bool  batValid = false;                 // false = no divider connected
@@ -660,65 +697,83 @@ void fmtBatV(char *b, size_t n) {       // "7.9V"
   snprintf(b, n, "%d.%dV", t / 10, t % 10);
 }
 
-// ---------------- Buttons ----------------
+// ---------------- Buttons (simple, same logic as the working test code) ----------------
+// Pressed = pin reads LOW (INPUT_PULLUP). No blocking delay anywhere.
+// Debounce is done with timestamps (8 ms), so the loop never waits.
 enum { B_UP, B_LEFT, B_OK, B_RIGHT, B_DOWN };
 const uint8_t btnPins[5] = {BTN_UP, BTN_LEFT, BTN_OK, BTN_RIGHT, BTN_DOWN};
 bool ev[5];
-bool prevDown[5];
-uint32_t nextFire[5], lastEdge[5];
+bool prevDown[5];                 // debounced (stable) state
+bool lastRaw[5];                  // last raw reading
+uint32_t rawChangeMs[5];
+uint32_t nextFire[5];
 
-void scanButtons() {
-  uint32_t now = millis();
-  for (uint8_t i = 0; i < 5; i++) {
-    ev[i] = false;
+#define BTN_DEBOUNCE_MS      8
+#define BTN_FIRST_REPEAT_MS  350
+#define BTN_REPEAT_MS        80
 
-    // LEFT button (index 1 = B_LEFT) gets EXTRA aggressive reading for weak/sticky switch
-    bool d;
-    if (i == B_LEFT) {
-      // 4-sample majority + almost no debounce so weak/sticky left always registers
-      uint8_t lows = 0;
-      for (uint8_t s = 0; s < 4; s++) {
-        if (!digitalRead(btnPins[i])) lows++;
-        delayMicroseconds(30);
-      }
-      d = (lows >= 2);                   // at least 2 of 4 samples low = pressed
-      if (d != prevDown[i]) {
-        if (now - lastEdge[i] < 3) continue;   // only 3 ms filter for left
-        lastEdge[i] = now;
-        prevDown[i] = d;
-        if (d) { ev[i] = true; nextFire[i] = now + 220; }
-      } else if (d && now >= nextFire[i]) {
-        ev[i] = true;
-        nextFire[i] = now + 70;          // faster repeat on left
-      }
-    } else {
-      d = !digitalRead(btnPins[i]);
-      if (d != prevDown[i]) {
-        if (now - lastEdge[i] < 15) continue;
-        lastEdge[i] = now;
-        prevDown[i] = d;
-        if (d) { ev[i] = true; nextFire[i] = now + 350; }
-      } else if (d && now >= nextFire[i]) {
-        ev[i] = true;
-        nextFire[i] = now + 100;
-      }
-    }
-  }
+static inline bool btnRawPressed(uint8_t pin) {
+  return digitalRead(pin) == LOW;
+}
+
+void buttonsAsInputs() {
+  for (uint8_t i = 0; i < 5; i++) pinMode(btnPins[i], INPUT_PULLUP);
 }
 
 void resyncButtons() {
   uint32_t now = millis();
   for (uint8_t i = 0; i < 5; i++) {
+    bool d = btnRawPressed(btnPins[i]);
     ev[i] = false;
-    prevDown[i] = !digitalRead(btnPins[i]);
-    lastEdge[i] = now;
-    nextFire[i] = now + 400;
+    prevDown[i] = d;
+    lastRaw[i] = d;
+    rawChangeMs[i] = now;
+    nextFire[i] = now + BTN_FIRST_REPEAT_MS;
   }
 }
 
+void btnRecover() {
+  buttonsAsInputs();
+  resyncButtons();
+}
+
+void scanButtons() {
+  uint32_t now = millis();
+  for (uint8_t i = 0; i < 5; i++) {
+    ev[i] = false;
+    bool r = btnRawPressed(btnPins[i]);
+    if (r != lastRaw[i]) { lastRaw[i] = r; rawChangeMs[i] = now; }
+
+    if (r != prevDown[i]) {
+      if (now - rawChangeMs[i] >= BTN_DEBOUNCE_MS) {      // stable long enough
+        prevDown[i] = r;
+        if (r) { ev[i] = true; nextFire[i] = now + BTN_FIRST_REPEAT_MS; }
+      }
+    } else if (r && now >= nextFire[i]) {                 // hold = repeat
+      ev[i] = true;
+      nextFire[i] = now + BTN_REPEAT_MS;
+    }
+  }
+}
+
+// waits until the key is released (no delay(), 2 s safety timeout)
 void waitRelease(uint8_t pin) {
-  while (!digitalRead(pin)) delay(10);
-  delay(50);
+  uint32_t t0 = millis(), relSince = 0;
+  while (millis() - t0 < 2000) {
+    if (btnRawPressed(pin)) relSince = 0;
+    else {
+      if (relSince == 0) relSince = millis();
+      if (millis() - relSince >= 10) break;
+    }
+  }
+  resyncButtons();
+}
+
+void waitExitKey() {
+  while (!btnRawPressed(BTN_OK) && !btnRawPressed(BTN_LEFT)) { }
+  waitRelease(BTN_OK);
+  waitRelease(BTN_LEFT);
+  btnRecover();
 }
 
 // ---------------- Display helper ----------------
@@ -735,13 +790,13 @@ void message(const char *l1, const char *l2 = "", uint16_t ms = 1000) {
 // OK = yes (true), any other key = no (false)
 bool askYes(const char *l1, const char *l2) {
   message(l1, l2, 0);
-  oled.setCursor(0, 44); oled.print("OK=yes  other=no"); oled.display();
+  oled.setCursor(0, 44); oled.print("Ok=yes  Other=no"); oled.display();
   resyncButtons();
   while (true) {
     scanButtons();
     if (ev[B_OK]) { waitRelease(BTN_OK); resyncButtons(); return true; }
     if (ev[B_UP] || ev[B_LEFT] || ev[B_RIGHT] || ev[B_DOWN]) { resyncButtons(); return false; }
-    delay(5);
+    delay(1);
   }
 }
 
@@ -756,7 +811,7 @@ uint32_t calcCrc(const SaveData &d) {
   return c;
 }
 
-const uint32_t SAVE_MAGIC = 0x4C466000u + NUM_SENSORS;   // v15k: CENTER 3-way speed boost + stopEnd ON
+const uint32_t SAVE_MAGIC = 0x4C46F150u;   // v15m: new magic -> old saved data ignored (calibrate + SAVE again)
 
 static uint32_t flashBase   = 0;
 static uint32_t flashSector = 0;
@@ -774,10 +829,23 @@ bool flashLocate() {
   return false;
 }
 
+// FLASH GUARD: the save sector must lie AFTER the end of the program. If the program is so big that it
+// reaches the save sector, erasing it would destroy part of the code (buttons / menu break after a save).
+#define FLASH_OVERLAP_GUARD 1      // set 0 if the linker says "undefined reference to _sidata"
+#if FLASH_OVERLAP_GUARD
+extern "C" uint32_t _sidata, _sdata, _edata;
+#endif
+
 bool saveAll() {
 #if USE_FLASH_SAVE
   saveErr[0] = 0;
   if (!flashLocate()) { snprintf(saveErr, sizeof(saveErr), "flash id %uK", flashKb); return false; }
+#if FLASH_OVERLAP_GUARD
+  {
+    uint32_t imgEnd = (uint32_t)&_sidata + ((uint32_t)&_edata - (uint32_t)&_sdata);
+    if (imgEnd > flashBase) { snprintf(saveErr, sizeof(saveErr), "code too big"); return false; }
+  }
+#endif
 
   SaveData d;
   memset(&d, 0, sizeof(d));
@@ -864,6 +932,7 @@ bool loadAll() {
   if (cfg.base < 40 || cfg.base > 255) cfg.base = 170;
   if (cfg.minSpd < 30 || cfg.minSpd > 255) cfg.minSpd = 120;
   if (cfg.maxSpd < 60 || cfg.maxSpd > 255) cfg.maxSpd = 230;
+  cfg.stopEnd = 1;                                   // all-black STOP always ON
   fixSpeeds();                                       // Min <= Base <= Max
   memcpy(minV, d.minV, sizeof(minV));
   memcpy(maxV, d.maxV, sizeof(maxV));
@@ -903,13 +972,13 @@ void detectPolarity() {
 
 bool autoCalibrate() {
   waitRelease(BTN_OK);
-  message("AUTO CALIBRATE", "Hands off! Starting", 1200);
+  message("Auto Calibrate", "Hands Off! Starting", 1200);
 
   for (uint8_t i = 0; i < NUM_SENSORS; i++) { tMin[i] = 4095; tMax[i] = 0; }
   memset(calHist, 0, sizeof(calHist));
 
-  message("CALIBRATING...", "Robot is spinning", 0);
-  oled.setCursor(0, 40); oled.print("OK = cancel"); oled.display();
+  message("Calibrating...", "Robot Is Spinning", 0);
+  oled.setCursor(0, 40); oled.print("Ok = Cancel"); oled.display();
 
   digitalWrite(STBY, HIGH);
   bool cancelled = false;
@@ -946,7 +1015,7 @@ bool autoCalibrate() {
   for (uint8_t i = 0; i < NUM_SENSORS; i++)
     if (maxV[i] < minV[i] || (maxV[i] - minV[i]) < 200) bad++;
   calibrated = (bad < NUM_SENSORS / 2);
-  if (!calibrated) { message("Calibration FAIL", "Check line / sensors", 1500); return false; }
+  if (!calibrated) { message("Calibration Fail", "Check Line / Sensors", 1500); return false; }
   calDirty = true;
 
   detectPolarity();
@@ -960,7 +1029,7 @@ bool saveCalibration() {
   Settings now = cfg;
   cfg = savedCfg;
   cfg.invert = now.invert;
-  message("Saving...", "Please wait", 0);
+  message("Saving...", "Please Wait", 0);
   bool ok = saveAll();
   recoverDisplay();
   cfg = now;
@@ -971,11 +1040,11 @@ bool saveCalibration() {
 // forget the old track calibration
 void resetCalibration() {
   waitRelease(BTN_OK);
-  if (!askYes("RESET calibration?", "For a new track")) return;
+  if (!askYes("Reset Calibration?", "For A New Track")) return;
   for (uint8_t i = 0; i < NUM_SENSORS; i++) { minV[i] = 0; maxV[i] = 4095; }
   calibrated = false;
   bool ok = saveCalibration();
-  message(ok ? "Calibration reset" : "Reset (not saved)", "Now Calibrate", 1300);
+  message(ok ? "Calibration Reset" : "Reset (Not Saved)", "Now Calibrate", 1300);
   resyncButtons();
 }
 
@@ -992,16 +1061,16 @@ bool calibrateShow(const char *lastA, const char *lastB) {
   oled.clearDisplay();
   oled.setTextSize(1);
   oled.setTextColor(SSD1306_WHITE);
-  oled.setCursor(0, 0);  oled.print(weak ? "Calibrated (weak)" : "Calibration OK");
-  oled.setCursor(0, 12); oled.print("Weak sensors: "); oled.print(weak);
+  oled.setCursor(0, 0);  oled.print(weak ? "Calibrated (Weak)" : "Calibration Ok");
+  oled.setCursor(0, 12); oled.print("Weak Sensors: "); oled.print(weak);
   oled.setCursor(0, 24);
-  if (polUnsure) oled.print("Line? check Invert");
+  if (polUnsure) oled.print("Line? Check Invert");
   else {
     char b[24];
-    snprintf(b, sizeof(b), "Invert %s (auto)", cfg.invert ? "ON" : "OFF");
+    snprintf(b, sizeof(b), "Invert %s (Auto)", cfg.invert ? "ON" : "OFF");
     oled.print(b);
   }
-  oled.setCursor(0, 32); oled.print(saved ? "Saved to flash" : "SAVE FAILED");
+  oled.setCursor(0, 32); oled.print(saved ? "Saved To Flash" : "Save Failed");
   oled.setCursor(0, 40); oled.print(lastA);
   if (lastB[0]) { oled.setCursor(0, 52); oled.print(lastB); }
   oled.display();
@@ -1010,28 +1079,31 @@ bool calibrateShow(const char *lastA, const char *lastB) {
 
 // calibrate, then OK = RUN now / other key = menu
 bool calibrateAndConfirm() {
-  if (!calibrateShow("OK = RUN now", "Other = menu/edit")) return false;
+  if (!calibrateShow("Ok = Run Now", "Other = Menu/Edit")) return false;
+  resyncButtons();
   while (true) {
     scanButtons();
     if (ev[B_OK]) return true;
     if (ev[B_UP] || ev[B_LEFT] || ev[B_RIGHT] || ev[B_DOWN]) return false;
-    delay(5);
+    delay(1);
   }
 }
 
 // calibrate only -> back to the menu
 bool calibrateOnly() {
-  if (!calibrateShow("Back to menu...", "")) return false;
+  if (!calibrateShow("Back To Menu...", "")) return false;
   delay(1200);
   waitRelease(BTN_OK);
+  btnRecover();
   return true;
 }
 
 // ---------------- Sensor view ----------------
 void viewSensors() {
-  if (!calibrated) { message("Calibrate first!", "", 1000); return; }
+  if (!calibrated) { message("Calibrate First!", "", 1000); return; }
   waitRelease(BTN_OK);
-  while (digitalRead(BTN_OK)) {
+  resyncButtons();
+  while (digitalRead(BTN_OK) && digitalRead(BTN_LEFT)) {      // OK or LEFT = back
     uint32_t tRd = micros();
     readSensors();
     uint32_t rdUs = micros() - tRd;
@@ -1043,7 +1115,7 @@ void viewSensors() {
       uint8_t h = (uint32_t)nval[i] * 40 / 1000;
       oled.fillRect(i * w, 46 - h, w - 1, h, SSD1306_WHITE);
     }
-    oled.setCursor(0, 0);  oled.print("OK=back  rd ");
+    oled.setCursor(0, 0);  oled.print("OK/< back rd ");
     oled.print(rdUs); oled.print("us");
     oled.setCursor(0, 54);
     if (st == LINE_OK)        { oled.print("err: "); oled.print(e, 1); }
@@ -1053,6 +1125,8 @@ void viewSensors() {
     delay(40);
   }
   waitRelease(BTN_OK);
+  waitRelease(BTN_LEFT);
+  resyncButtons();
 }
 
 // ---------------- Find line before RUN ----------------
@@ -1060,6 +1134,8 @@ static bool looksWrong(LineState st) {
   return st == LINE_ALL || (st == LINE_OK && lastLineSum > WIDE_SUM);
 }
 
+// The robot does NOT spin to look for the line (FIND_LINE_SPIN 0).
+// It only checks the polarity (Invert) without moving, then the run starts at once.
 bool findLine() {
   float e = 0;
   readSensors();
@@ -1074,8 +1150,11 @@ bool findLine() {
   }
   if (st != LINE_LOST) return true;
 
-  message("FINDING LINE", "Spinning...", 0);
-  oled.setCursor(0, 40); oled.print("OK = cancel"); oled.display();
+#if !FIND_LINE_SPIN
+  return true;                          // no spinning: start the run anyway (put the robot ON the line)
+#else
+  message("Finding Line", "Spinning...", 0);
+  oled.setCursor(0, 40); oled.print("Ok = Cancel"); oled.display();
   uint32_t t0 = millis();
   while (true) {
     uint32_t el = millis() - t0;
@@ -1088,8 +1167,9 @@ bool findLine() {
     if (st == LINE_OK && lastLineSum <= WIDE_SUM) return true;
   }
   brakeMotors();
-  message("Line not found", "Put bot on line", 1500);
+  message("Line Not Found", "Put Bot On Line", 1500);
   return false;
+#endif
 }
 
 // =====================================================================
@@ -1097,25 +1177,25 @@ bool findLine() {
 // =====================================================================
 
 // ---------- JUNCTION LOCK (Y / diamond / square-box / side branches): follow the menu Priority ----------
-const int   JCT_CONFIRM       = 2;                 // loops a junction must be seen
-const unsigned long JCT_HOLD_MS = 100;             // v15h: stay locked a bit longer after last seen
-const float JCT_WINDOW        = STEP * 1.2f;       // v15h: even tighter CENTER – ignore square/box + triangle stubs
-const float JCT_STEP_CENTER   = 25.0f;             // v15h: smaller steps – hold main straight line harder
-const float JCT_STEP_SIDE     = 220.0f;            // LEFT / RIGHT: max change per loop
+const int   JCT_CONFIRM       = 2;
+const unsigned long JCT_HOLD_MS = 100;
+const float JCT_WINDOW        = STEP * 1.2f;
+const float JCT_STEP_CENTER   = 25.0f;
+const float JCT_STEP_SIDE     = 220.0f;
 int jctCnt = 0;
 unsigned long jctUntil = 0;
 // memory of the last junction: used when the line ends right after it (T / Y end)
 const unsigned long JCT_MEMORY_MS   = 280;
-const unsigned long JCT_STRAIGHT_MS = 220;         // v15h: CENTER holds straight longer before searching
+const unsigned long JCT_STRAIGHT_MS = 220;
 unsigned long jctSeenMs = 0, prioSeenMs = 0;
-int  jctExtra = 0;                                 // extra path seen only on this side (-1 left / +1 right)
+int  jctExtra = 0;
 bool gapFromJct = false;
 // STRICT T IGNORE: if the line goes on straight ahead, bars / side boxes / roads are ignored
-const unsigned long TG_MAX_MS = 480;               // v15h: much longer = harder ignore of square-box / T bars
-float tgHeading = 0, tgWidth = 0;                  // line position / width before the junction
+const unsigned long TG_MAX_MS = HARD_T_IGNORE ? 1500 : 480;   // HARD T: a long / slow T crossing is not given up after 480 ms
+float tgHeading = 0, tgWidth = 0;
 bool  tgValid = false, tgBlocked = false;
 unsigned long tgUntil = 0, tgStart = 0;
-unsigned long barSeenMs = 0;                       // used if the line ends right after a bar (L corner / T end)
+unsigned long barSeenMs = 0;
 int   barSide = 0;
 
 // ---------- sensor -> digital mask + stub / crossing rejection ----------
@@ -1172,7 +1252,7 @@ void readLine() {
   // old line position stays valid through a short dropout (see LOST_DEBOUNCE_MS in handlePID)
   bool haveRef = prevFound || (lastSeenMs != 0 && millis() - lastSeenMs < LOST_DEBOUNCE_MS);
 
-  // ---- INVERTED ZONE: white line on black background (menu: Gap/T/Zone > White zone) ----
+  // ---- INVERTED ZONE: white line on black background (menu: Track > White zone) ----
   {
     int ga = -1, gb = -1;
     if (cfg.invOn && !SIMPLE_TRACK && count >= INV_MIN_BLACK && count < NUM_SENSORS) {
@@ -1277,7 +1357,7 @@ void readLine() {
     }
 
     // Y-fork (left + right path) -> follow priority side.
-    // ESP-style: if center still holds the main line under IGNORE → never take a side fork (T / box / stub).
+    // ESP-style: if center still holds the main line under IGNORE -> never take a side fork (T / box / stub).
     bool forkPicked = false;
     {
       int cBits = 0;
@@ -1297,11 +1377,9 @@ void readLine() {
       }
     }
     // ONLY the compact fish / infinity shape (blue mark) forces RIGHT.
-    // Normal open Y-forks and triangle stubs do NOT trigger this.
-    // Conditions: both sides present + overall span not too wide (fish is local) + main line still near center.
     if (nB >= 2 && blobLeft && blobRight) {
       int span = bB[nB - 1] - bA[0] + 1;
-      bool compactFish = (span >= 6 && span <= 12);          // fish is local, not a long bar
+      bool compactFish = (span >= 6 && span <= 12);
       bool centerAlive  = (ref > weights[3] && ref < weights[NUM_SENSORS - 4]);
       if (compactFish && centerAlive) {
         forceRightUntil = millis() + FORCE_RIGHT_MS;
@@ -1338,20 +1416,16 @@ void readLine() {
       float dA = fabsf(pa - ref);
       float dB = fabsf(pb - ref);
 
-      // ---- ESP-style CENTER-CONTINUES hard ignore (v15i) ----
-      // ESP: only enter junction when wide+edge AND center is NOT solid.
-      // Here: if middle sensors still see the line, force hold center (ignore side box/T/stub).
+      // ---- ESP-style CENTER-CONTINUES hard ignore ----
       int centerBits = 0;
       for (int k = 5; k <= 10; k++) if (m & (1u << k)) centerBits++;   // 6 middle sensors of 16
       bool centerContinues = (centerBits >= 3) && (ref > weights[4] && ref < weights[NUM_SENSORS - 5]);
 
-      // 3-way (L + C + R): left edge path + center + right edge path
-      // used for CENTER priority speed boost through the junction
+      // 3-way (L + C + R): used for CENTER priority speed boost through the junction
       if ((blobLeft || bestA <= 2) && (blobRight || bestB >= NUM_SENSORS - 3) && centerBits >= 3)
         threeWayNow = true;
 
       if (IGNORE_T_JUNCTION && centerContinues) {
-        // main line still under center → ignore yellow box / T bar / side stub completely
         c = ref;
         lastBarMs = millis();
         stubDir = 0;
@@ -1383,11 +1457,7 @@ void readLine() {
     }
     c = constrain(c, -3500.0f, 3500.0f);
 
-    // ---- LINE LOCK: stay glued to the line we are following (active from the first loop of the run) ----
-    //  1) the blob nearest to the PREDICTED position is chosen (old position + line speed)
-    //  2) a jump bigger than LOCK_JUMP from the prediction is ignored for LOCK_HOLD_MS (other line / noise);
-    //     meanwhile the line keeps moving with its last speed
-    //  3) the line position changes at most LOCK_SLEW per loop
+    // ---- LINE LOCK: stay glued to the line we are following ----
     if (haveRef && mode == M_PID) {
       if (forkPicked) {
         c = ref + constrain(c - ref, -FORK_SLEW, FORK_SLEW);
@@ -1441,7 +1511,7 @@ void readLine() {
           if ((m & (1u << k)) && side * (weights[k] - ref) > JCT_WINDOW) onSide = true;
 
         int from = 0, to = NUM_SENSORS - 1;
-        bool useWindow = (side == 0) || (branchEdge == side);   // steep side branch: hold, the branch turn takes it
+        bool useWindow = (side == 0) || (branchEdge == side);
         if (!useWindow) {                                       // shallow fork: follow the outer path
           if (side < 0) { while (from < NUM_SENSORS - 1 && !(m & (1u << from))) from++; to = min(from + LINE_W - 1, NUM_SENSORS - 1); }
           else          { while (to > 0 && !(m & (1u << to))) to--; from = max(to - LINE_W + 1, 0); }
@@ -1460,14 +1530,12 @@ void readLine() {
         c = ref + constrain(target - ref, -step, step);
         lockVel = 0;
         lockSince = 0;
-        if (side != 0) forkNow = true;                  // LEFT / RIGHT: slow down (and leave turbo) at the junction; CENTER keeps speed
+        if (side != 0) forkNow = true;
         if (side != 0 && onSide && stubWide) stubDir = side;    // line ends here -> turn to the priority side
       }
     }
 
-    // ---- STRICT T IGNORE (off on a simple track; only when IGNORE_T_JUNCTION) ----
-    //  a crossing bar is passed at full speed (no forkNow here)
-    //  forkPicked: Priority already chose the arm — do not pull back to center
+    // ---- STRICT T IGNORE (only when IGNORE_T_JUNCTION) ----
     if (haveRef && armed && mode == M_PID && !SIMPLE_TRACK && IGNORE_T_JUNCTION && forkPicked) {
       tgHeading = c; tgBlocked = true; tgUntil = 0;     // fork: Priority decides
     } else if (haveRef && armed && mode == M_PID && !SIMPLE_TRACK && IGNORE_T_JUNCTION) {
@@ -1493,12 +1561,14 @@ void readLine() {
 
       // one-sided stub on the Priority side is taken as a branch (not ignored)
       bool takeBranch = false;
-      if (bar && cfg.priority != PRIO_CENTER) {
+      if (!HARD_T_IGNORE && bar && cfg.priority != PRIO_CENTER) {   // HARD T: IGNORE means ignore, even one-sided stubs
         bool bl = weights[barA] < tgHeading - STEP * 3.0f;
         bool br = weights[barB] > tgHeading + STEP * 3.0f;
         takeBranch = (cfg.priority == PRIO_LEFT) ? (bl && !br) : (br && !bl);
       }
-      bool active = tgValid && !tgBlocked && (junction || nm < tgUntil) && (thin || bar) && !takeBranch;
+      // HARD T: once ignoring has started, keep ignoring for the hold time even if thin / bar flickers for one loop
+      bool active = tgValid && !tgBlocked && (junction || nm < tgUntil) &&
+                    (thin || bar || (HARD_T_IGNORE && nm < tgUntil)) && !takeBranch;
       if (active && junction) {
         if (nm >= tgUntil) tgStart = nm;
         tgUntil = nm + JCT_HOLD_MS;
@@ -1507,7 +1577,7 @@ void readLine() {
 
       if (active) {
         float target = thin ? thinPos : tgHeading;
-        c = ref + constrain(target - ref, -45.0f, 45.0f);   // v15h: tighter pull to straight through box/T
+        c = ref + constrain(target - ref, -45.0f, 45.0f);
         if (bar) {
           bool xl = weights[barA] < tgHeading - STEP * 3.0f;
           bool xr = weights[barB] > tgHeading + STEP * 3.0f;
@@ -1636,6 +1706,12 @@ void runPID(unsigned long ms) {
   calculatePID();
   updateHardness(ms);
 
+  // v15m OVERSHOOT GUARD: line far off-centre -> no turbo, MIN speed (hardness 0.7 > Min start)
+  if (fabsf(smoothError) > OVERSHOOT_SMOOTH || fabsf(error) > OVERSHOOT_RAW) {
+    turboOn = false; straightSince = 0;
+    markHard(0.7f);
+  }
+
   // turbo D-term: error change over the last 4 loops (12 ms) -> less sensor noise
   static float eHist[5];
   static uint8_t eIdx = 0;
@@ -1651,8 +1727,7 @@ void runPID(unsigned long ms) {
 
   if (raceDrive(ms, derivT)) return;
 
-  // ---- TURBO: straight line = MAX speed with gentle PD ----
-  // starts after STRAIGHT_MS of straight line, stops only above TURBO_EXIT_ERR (hysteresis)
+  // ---- TURBO: straight line = BASE + TURBO_ADD with gentle PD ----
   if (ms - straightLastMs > 60) {
     straightSince = 0; turboOn = false; corrT = 0;
     for (uint8_t i = 0; i < 5; i++) eHist[i] = smoothError;
@@ -1693,10 +1768,10 @@ void runPID(unsigned long ms) {
   bool awActive = cfg.awOn && (ms < awUntil);
 
   if (turboOn) {
-    int   tmax = MAX_SPEED;
+    int   tmax = min(MAX_SPEED, BASE_SPEED + TURBO_ADD);      // v15m: turbo limited to base + 25
     float kpt  = cfg.kpT;
     if (awActive) {
-      tmax = max(BASE_SPEED, MAX_SPEED - cfg.awCut);
+      tmax = max(BASE_SPEED, tmax - cfg.awCut);
       kpt  = cfg.kpT * AW_KP_SCALE;
     }
     float pT = smoothError;                               // turbo dead-zone
@@ -1743,8 +1818,9 @@ void runPID(unsigned long ms) {
   if (ms < slowUntil && targetBase > JUNCTION_SPEED) targetBase = JUNCTION_SPEED;
   if (targetBase < MIN_SPEED) targetBase = MIN_SPEED;
 
-  // CENTER 3-way boost: push through L+C+R junction on the center line (less side-path risk)
-  if (cfg.priority == PRIO_CENTER && ms < centerBoostUntil && !turboOn) {
+  // CENTER 3-way boost: only +5, only while the line is centred and the curve is calm (no overshoot)
+  if (cfg.priority == PRIO_CENTER && ms < centerBoostUntil && !turboOn &&
+      fabsf(smoothError) < DEADBAND * 2.0f && hardness < 0.3f) {
     targetBase = min(targetBase + CENTER_BOOST_ADD, MAX_SPEED);
   }
 
@@ -1778,8 +1854,10 @@ void startTurn(int dir, unsigned long ms, int soft = 0) {
 void checkFinish(unsigned long ms) {
   if (mode == M_END) return;
 
-  // ALL-BLACK AUTO STOP: every sensor sees black (finish box), only after the robot was armed
-  if (STOP_AT_END && armed && mode == M_PID && activeCount >= NUM_SENSORS) {
+  // ALL-BLACK AUTO STOP (always on): all (or 15 of 16) sensors black after armed -> stop.
+  // v15m: skipped inside a White zone (black block with a white line is NOT the finish).
+  bool inWZ = invZone || (invLastMs != 0 && ms - invLastMs < INV_HOLD_MS + 400);
+  if (armed && mode != M_UTURN && !inWZ && activeCount >= NUM_SENSORS - 1) {
     if (allBlackStart == 0) allBlackStart = ms;
     if ((ms - allBlackStart) >= ALL_BLACK_MS) {
       mode = M_END;
@@ -1906,7 +1984,7 @@ void handlePID(unsigned long ms) {
     // GAP: robot fairly straight, no stub -> go straight over the gap
     // CORNER: wide stub before loss, big error, or already in a curve with |error| >= CORNER_ERR
     bool inCurve = (hardBefore >= GAP_CURVE_HARD);
-    // line slipping out sideways at speed (already off-centre and still moving outward) = corner, not a gap
+    // line slipping out sideways at speed = corner, not a gap
     bool sideExit = (fabsf(error) >= 800.0f && error * lockVel > 0 && fabsf(lockVel) >= 40.0f);
     bool cornerNow = cornerHint || sideExit || fabsf(error) >= GAP_STRAIGHT_ERR ||
                      (inCurve && fabsf(error) >= CORNER_ERR);
@@ -1949,17 +2027,33 @@ void handlePID(unsigned long ms) {
     }
   }
 
-  // CENTER priority + 3-way (L+C+R): arm brief speed boost to cut through on center line
-  if (armed && threeWayNow && cfg.priority == PRIO_CENTER && prioDir() == 0) {
+  // SPEED RULES (armed only):
+  //  1) CLEAN center line (one thin blob under the centre, nothing left / right)  -> base + 5
+  //  2) side line / stub / bar / 3-way visible (left or right)                    -> plain BASE speed
+  //     (no +5 and no turbo while it is seen)
+  //  3) complex shape (fork / loop / branch / bar-turn / fish)                    -> MIN speed
+  bool sideLines = stubWide || threeWayNow || (activeCount > maxRun);
+  bool cleanCenter = (mask & M_CENTER) && fabsf(error) < DEADBAND &&
+                     activeCount <= LINE_W_MAX && !sideLines &&
+                     !forkNow && !branchPending && !barPending;
+  if (armed && cleanCenter && cfg.priority == PRIO_CENTER && prioDir() == 0) {
     centerBoostUntil = ms + CENTER_BOOST_MS;
+  } else {
+    centerBoostUntil = 0;                           // boost is cancelled the moment anything else is seen
+  }
+  if (armed && sideLines) {                         // left / right line seen: leave turbo, run at BASE
+    turboOn = false; straightSince = 0;
+  }
+  if (armed && (forkNow || loopMode || branchPending || barPending || ms < forceRightUntil)) {
+    turboOn = false; straightSince = 0;
+    markHard(0.6);                                  // hardness 0.6 = MIN speed (see Turbo: Min start)
   }
 
-  // Thick black bar / finish-box pattern:
-  // - if Stop at end = ON  → slow to junction speed (and later stop in checkFinish)
-  // - if Stop at end = OFF → ignore (keep normal PID / turbo) so robot passes the marked black rectangle smoothly
+  // Thick black bar / finish-box pattern: slow to junction speed (later stop in checkFinish)
   if (STOP_AT_END && armed && isFinishPattern() && wideStart != 0 && (ms - wideStart) >= FINISH_SLOW_MS) {
-    setMotors(JUNCTION_SPEED, JUNCTION_SPEED, false);
-    currentBase = JUNCTION_SPEED;
+    int js = min(JUNCTION_SPEED, currentBase);      // v15m: never speed UP on a bar
+    setMotors(js, js, false);
+    currentBase = js;
     markHard(0.5);
     if (!IGNORE_T_JUNCTION && prioDir() != 0) barPending = true;    // T / + (not finish) -> turn after it
     return;
@@ -1969,9 +2063,6 @@ void handlePID(unsigned long ms) {
 }
 
 // GAP: line vanished while going straight -> drive STRAIGHT for GAP_MS.
-// Not found in time:
-//   - a direction is known and the gap did not start at a junction -> CORNER turn
-//   - after a junction, or no direction known yet -> BACK-TRACK (reverse to the old line, then search)
 void handleGap(unsigned long ms) {
   if (lineFound) { mode = M_PID; markHard(0.6); return; }
 
@@ -1989,9 +2080,8 @@ void handleGap(unsigned long ms) {
   }
 }
 
-// BACK-TRACK: reverse along the same path until the old line is under the centre sensors
-// (+ BACK_SINK_MS), pivot to the last direction (BACK_TURN_MS), then sweep the OPPOSITE side
-// (BACK_TURN2_MS). Nothing found -> U-turn search.
+// BACK-TRACK: reverse along the same path until the old line is under the centre sensors,
+// pivot to the last direction, then sweep the OPPOSITE side. Nothing found -> U-turn search.
 void handleBack(unsigned long ms) {
   if (lineFound && (mask & M_CENTER) && activeCount <= CENTER_MAX_CNT) {
     if (backFoundMs == 0) backFoundMs = ms;
@@ -2137,6 +2227,66 @@ void handleTurn(unsigned long ms) {
   else             setMotors(TURN_SPEED, inner);
 }
 
+// ---------- WHITE-ZONE RESCUE (acts ONLY when the white line is lost inside / right after a zone) ----------
+unsigned long wzSeenMs = 0, wzBadSince = 0, wzResStart = 0, wzCoolUntil = 0;
+int  wzSide = 0;
+bool wzRes = false;
+const unsigned long WZ_WINDOW_MS = 1500;   // rescue allowed this long after the last white-zone detection
+const unsigned long WZ_BAD_MS    = 60;     // bad state must last this long
+const unsigned long WZ_FIRST_MS  = 350;    // first sweep side, then the opposite side
+const unsigned long WZ_RES_MAX   = 1100;   // give up -> normal code takes over
+
+// true = rescue is driving the motors this loop, false = normal code runs
+bool wzRescueStep(unsigned long ms) {
+  if (!cfg.invOn || !armed) return false;
+
+  if (invZone) {                                   // normal white-line following: just remember
+    wzSeenMs = ms;
+    if (fabsf(error) > 300) wzSide = (error < 0) ? -1 : 1;
+    wzBadSince = 0;
+    if (wzRes) {                                   // white line found again -> back to PID
+      wzRes = false;
+      mode = M_PID;
+      wasLost = true; integral = 0; currentBase = MIN_SPEED;
+      turboOn = false; straightSince = 0; corrT = 0;
+      lockVel = 0; lockSince = 0; lastSeenMs = 0;
+      markHard(0.6f);
+    }
+    return false;
+  }
+
+  if (wzRes) {                                     // sweeping to find the white line
+    unsigned long t = ms - wzResStart;
+    if (t > WZ_RES_MAX) {                          // not found: old behaviour continues
+      wzRes = false; wzSeenMs = 0; wzCoolUntil = ms + 1500;
+      return false;
+    }
+    int d = (wzSide != 0) ? wzSide : ((lastDirection != 0) ? lastDirection : 1);
+    if (t >= WZ_FIRST_MS) d = -d;
+    int s = cfg.uturnSpd;
+    if (d < 0) setMotors(-s, s);
+    else       setMotors(s, -s);
+    currentBase = MIN_SPEED;
+    return true;
+  }
+
+  bool okMode = (mode == M_PID || mode == M_GAP || mode == M_CORNER);
+  bool bad = (activeCount >= NUM_SENSORS - 1) || !lineFound;
+  if (okMode && bad && wzSeenMs != 0 && ms - wzSeenMs < WZ_WINDOW_MS && ms >= wzCoolUntil) {
+    if (wzBadSince == 0) wzBadSince = ms;
+    if (ms - wzBadSince >= WZ_BAD_MS) {
+      wzRes = true; wzResStart = ms; wzBadSince = 0;
+      mode = M_PID;
+      turboOn = false; straightSince = 0;
+      allBlackStart = 0;
+      return true;
+    }
+  } else {
+    wzBadSince = 0;
+  }
+  return false;
+}
+
 void resetRunState() {
   mode = M_PID;
   error = smoothError = previousError = 0;
@@ -2154,6 +2304,7 @@ void resetRunState() {
   barPending = false;
   branchEdge = 0; branchCnt = 0; branchPending = false; branchDir = 0; branchMs = 0;
   invCnt = 0; invLastMs = 0; invZone = false;
+  wzSeenMs = 0; wzBadSince = 0; wzResStart = 0; wzCoolUntil = 0; wzSide = 0; wzRes = false;
   sbUntil = 0; sbCool = 0;
   gapK = 0; cornerBrakeUntil = 0; lastBarMs = 0;
   thickCand = 0; thickCnt = 0;
@@ -2186,16 +2337,16 @@ void drawTimer(uint32_t elapsedMs, bool finished, bool lost = false) {
   oled.setTextColor(SSD1306_WHITE);
   oled.setTextSize(1);
   oled.setCursor(0, 0);
-  if (lost)          oled.print("LINE LOST! Time stop");
-  else if (finished) oled.print("FINISH! Track time");
-  else               oled.print("RUNNING  (OK=stop)");
+  if (lost)          oled.print("Line Lost! Time Stop");
+  else if (finished) oled.print("Finish! Track Time");
+  else               oled.print("Running  (Ok=stop)");
   oled.setTextSize(2);
   oled.setCursor(10, 28);
   oled.print(b);
   oled.setTextSize(1);
   oled.setCursor(0, 56);
-  if (lost || finished) oled.print("OK = menu");
-  else                  oled.print("min : sec . 1/100");
+  if (lost || finished) oled.print("Ok = Menu");
+  else                  oled.print("Min : Sec . 1/100");
   oled.display();
 }
 
@@ -2308,7 +2459,7 @@ void raceEndRun(bool finished, bool lost) {
   char s[22];
   if (raceMode == 1) {
     if (lost || raceBad || nSeg == 0) {
-      message("LEARN FAILED", "Run it again", 1800);
+      message("Learn Failed", "Run It Again", 1800);
     } else {
       if (finished) { seg[nSeg].dir = 0; seg[nSeg].len = segDist; nSeg++; }
       mapReady = true;
@@ -2316,10 +2467,10 @@ void raceEndRun(bool finished, bool lost) {
       int n = 0;
       for (; n < nSeg && n < 20; n++) s[n] = seg[n].dir < 0 ? 'L' : (seg[n].dir > 0 ? 'R' : 'S');
       s[n] = 0;
-      message("LEARNED -> RACE", s, 2500);
+      message("Learned -> Race", s, 2500);
     }
   } else if (raceBad) {
-    message("MAP MISMATCH", "Learn again", 1800);
+    message("Map Mismatch", "Learn Again", 1800);
   }
   resyncButtons();
 }
@@ -2407,7 +2558,7 @@ void drawFinish(uint32_t finalMs, bool newBest) {
   oled.setTextColor(SSD1306_WHITE);
   oled.setTextSize(1);
   oled.setCursor(0, 0);
-  oled.print("FINISH!  Lap "); oled.print(lapCount);
+  oled.print("Finish!  Lap "); oled.print(lapCount);
   fmtTime(finalMs, b, sizeof(b));
   oled.setTextSize(2);
   oled.setCursor(10, 12);
@@ -2416,13 +2567,13 @@ void drawFinish(uint32_t finalMs, bool newBest) {
   fmtTime(bestLapMs, b, sizeof(b));
   oled.setCursor(0, 33);
   oled.print("Best "); oled.print(b);
-  if (newBest) oled.print(" NEW!");
+  if (newBest) oled.print(" New!");
   if (lapCount > 1) {
     fmtTime(prevLapMs, b, sizeof(b));
     oled.setCursor(0, 43);
     oled.print("Prev "); oled.print(b);
   }
-  oled.setCursor(0, 56); oled.print("OK = menu");
+  oled.setCursor(0, 56); oled.print("Ok = Menu");
   oled.display();
 }
 
@@ -2434,33 +2585,33 @@ bool batteryOkToRun() {
   char b[16], l[24];
   fmtBatV(b, sizeof(b));
   snprintf(l, sizeof(l), "%s  %d%%", b, batPct);
-  message("LOW BATTERY!", l, 0);
-  oled.setCursor(0, 44); oled.print("OK=run  other=cancel");
+  message("Low Battery!", l, 0);
+  oled.setCursor(0, 44); oled.print("Ok=run  Other=cancel");
   oled.display();
   resyncButtons();
   while (true) {
     scanButtons();
     if (ev[B_OK]) { waitRelease(BTN_OK); resyncButtons(); return true; }
     if (ev[B_UP] || ev[B_LEFT] || ev[B_RIGHT] || ev[B_DOWN]) { resyncButtons(); return false; }
-    delay(5);
+    delay(1);
   }
 }
 
 // ---------------- Run ----------------
 void runRobot() {
-  if (!calibrated) { message("Calibrate first!", "", 1000); return; }
-  message("RUNNING", "OK = stop", 0);
+  if (!calibrated) { message("Calibrate First!", "", 1000); return; }
+  message("Running", "Ok = Stop", 0);
   waitRelease(BTN_OK);
   delay(500);
 
   if (!batteryOkToRun()) return;
 
-  for (int s = cfg.startDelay; s > 0; s--) {         // start countdown (System > Start delay)
+  for (int s = cfg.startDelay; s > 0; s--) {         // start countdown (Settings > Start > Start delay)
     oled.clearDisplay();
     oled.setTextColor(SSD1306_WHITE);
     oled.setTextSize(1);
-    oled.setCursor(0, 0);  oled.print("Starting in...");
-    oled.setCursor(0, 56); oled.print("OK = cancel");
+    oled.setCursor(0, 0);  oled.print("Starting In...");
+    oled.setCursor(0, 56); oled.print("Ok = Cancel");
     oled.setTextSize(3);
     oled.setCursor(56, 22); oled.print(s);
     oled.display();
@@ -2473,9 +2624,9 @@ void runRobot() {
   }
 
   digitalWrite(STBY, HIGH);
-  if (!findLine()) return;
+  if (!findLine()) return;              // no spinning, only a polarity check
 
-  pwmScale = 1.0f;                      // battery compensation (Extras > Batt comp)
+  pwmScale = 1.0f;                      // battery compensation (Settings > Battery > Batt comp)
   if (cfg.batOn && cfg.batComp) {
     updateBattery(true);
     if (batValid) pwmScale = constrain((cfg.batCells * 4.0f) / batV, 1.0f, 1.3f);
@@ -2490,7 +2641,6 @@ void runRobot() {
   uint32_t lastLoopUs = micros();
 
   uint32_t runStartMs = millis();
-  uint32_t lastTimerDraw = runStartMs;
   unsigned long tPrevMs = runStartMs;
   bool tPrev = false;
   bool timerFrozen = false;
@@ -2510,16 +2660,18 @@ void runRobot() {
     unsigned long ms = millis();
     loopUpdate(ms);
 
-    checkFinish(ms);
+    if (!wzRescueStep(ms)) {
+      checkFinish(ms);
 
-    switch (mode) {
-      case M_PID:      handlePID(ms);      break;
-      case M_GAP:      handleGap(ms);      break;
-      case M_CORNER:   handleCorner(ms);   break;
-      case M_UTURN:    handleUturn(ms);    break;
-      case M_TURN:     handleTurn(ms);     break;
-      case M_BACK:     handleBack(ms);     break;
-      case M_END:      break;
+      switch (mode) {
+        case M_PID:      handlePID(ms);      break;
+        case M_GAP:      handleGap(ms);      break;
+        case M_CORNER:   handleCorner(ms);   break;
+        case M_UTURN:    handleUturn(ms);    break;
+        case M_TURN:     handleTurn(ms);     break;
+        case M_BACK:     handleBack(ms);     break;
+        case M_END:      break;
+      }
     }
 
     if (!timerFrozen) logSample();
@@ -2585,32 +2737,55 @@ void runRobot() {
     if (newBest) bestLapMs = finalMs;
     drawFinish(finalMs, newBest);
     delay(300);
-    while (digitalRead(BTN_OK)) delay(10);
-    waitRelease(BTN_OK);
-    resyncButtons();
+    waitExitKey();                      // OK or LEFT = back to menu
   } else if (timerFrozen) {
     waitRelease(BTN_OK);
     drawTimer(frozenMs, false, true);
-    while (digitalRead(BTN_OK)) delay(10);
-    waitRelease(BTN_OK);
-    resyncButtons();
+    waitExitKey();
   } else {
     waitRelease(BTN_OK);
     resyncButtons();
   }
   raceEndRun(finished, timerFrozen);
+  btnRecover();                                         // motors/OLED done — keys ready for menu
 }
 
-// ---------------- Menu (grouped sub-menus) ----------------
+// ---------------- Menu (grouped sub-menus, v15n user-friendly layout) ----------------
 //  UP / DOWN = cursor | RIGHT or OK = open group | LEFT / RIGHT = change value (hold = repeat)
 //  OK on a number = big edit screen (LEFT/RIGHT = 1 step, UP/DOWN = 10 steps, OK = done)
 //  OK on ON/OFF or a choice = next choice | "< Back" (or LEFT on an action row) = back
+//  A dot at the left edge of a row = not saved yet (also shown on a group that contains such a value)
+//
+//  HOME screen ........... status at a glance. UP / DOWN scroll, OK / RIGHT = main menu, LEFT = Quick menu
+//
+//  MENU MAP (every setting lives in exactly ONE place; actions may have a shortcut):
+//   RUN / Calibration ......... the 2 things used most -> always on top;  SAVE = last row of the main menu
+//   Track ..................... Priority, T/branch, Gap, White zone, Finish / stop
+//   Drive
+//     Presets ................. Load / Store / Edit SAFE, NORMAL, FAST, SMOOTH
+//     Speed ................... Base / Min / Max, Accel, Decel, Wheel slew
+//     PID ..................... Kp, Ki, Kd, filters, deadband
+//     Turbo ................... Turbo on/off, trigger, exit, Turbo Kp / Kd, speed levels
+//     Turns ................... Sharp turn, pivot, corner, U-turn
+//     Brake ................... Smart brake
+//     Stability ............... Line lock + Anti-wobble
+//     Race/Learn .............. Race mode, Start speed, Brake distance
+//   Tools ..................... Sensor view, Motor test, Button test, Lap stats, Run report, Run graph, Battery info
+//   Settings
+//     Sensor .................. Black level, Invert, Reverse, Reset calibration
+//     Motor ................... Motor direction, Motor test
+//     Start ................... Cal speed, Start delay, Live timer
+//     Battery ................. Battery info, monitor, Cells, Div ratio, Warn, Batt comp
+//     Reset ................... Undo, Reset defaults, Reset presets
+//   Quick menu (from HOME: LEFT) . Priority, T/branch, White zone, Turbo, Base speed, Race mode, RUN
 enum ActId : uint8_t { ACT_RUN, ACT_CAL, ACT_VIEW, ACT_SAVE, ACT_BACK, ACT_MTEST, ACT_RESET, ACT_BAT, ACT_LAPS, ACT_REPORT,
                        ACT_LOAD0, ACT_LOAD1, ACT_LOAD2, ACT_STORE0, ACT_STORE1, ACT_STORE2,
-                       ACT_UNDO, ACT_PRESETRST, ACT_CALRST, ACT_GRAPH, ACT_SMOOTH };
-enum GroupId : uint8_t { G_MAIN, G_PID, G_SPEED, G_TURN, G_SENS, G_SPEC, G_SYS, G_EXT, G_TURBO, G_PRE,
-                         G_PS0, G_PS1, G_PS2,            // SAFE / NORMAL / FAST editor
-                         G_RST };
+                       ACT_UNDO, ACT_PRESETRST, ACT_CALRST, ACT_GRAPH, ACT_SMOOTH, ACT_BTEST };
+enum GroupId : uint8_t { G_MAIN, G_TRACK, G_DRIVE, G_TOOLS, G_SET,
+                         G_PRE, G_PS0, G_PS1, G_PS2,                    // Presets + SAFE / NORMAL / FAST editor
+                         G_SPEED, G_PID, G_TURBO, G_TURN, G_BRAKE, G_STAB, G_RACE,
+                         G_SENS, G_MOTOR, G_START, G_BATT, G_RST,
+                         G_QUICK };                                     // quick menu: opened from HOME (LEFT), last in the list
 
 const char *const offOn[2]    = {"OFF", "ON"};
 const char *const jNames[2]   = {"IGNORE", "TAKE"};
@@ -2625,191 +2800,268 @@ const char *const dirNames[2] = {"NORMAL", "FLIP"};
 #define IT_CHO(n, f, hi, lab)       {n, K_U8,  0, (void *)&cfg.f, 1, 0, hi, 0, "", lab}
 #define IT_BOOL(n, f)               {n, K_B,   0, (void *)&cfg.f, 1, 0, 1, 0, "", offOn}
 
+// ---- MAIN: RUN, Calibration, 4 folders, and SAVE as the very last row ----
 const Item mainItems[] = {
-  IT_ACT("RUN",          ACT_RUN),
-  {"Race mode",  K_U8, 0, &raceMode,  1, 0,  2,   0, "", raceNames},
-  {"Start spd",  K_I,  0, &raceStart, 5, 40, 255, 0, "", nullptr},
-  {"Brake dist", K_I,  0, &raceBrake, 5, 0,  300, 0, "", nullptr},
-  IT_ACT("Calibrate",    ACT_CAL),
-  IT_ACT("Reset calibration", ACT_CALRST),
-  IT_ACT("Sensor view",  ACT_VIEW),
-  IT_SUB("Presets",      G_PRE),
-  IT_SUB("PID tuning",   G_PID),
-  IT_SUB("Speed",        G_SPEED),
-  IT_SUB("Turbo/Lock",   G_TURBO),
-  IT_SUB("Turns/corner", G_TURN),
-  IT_SUB("Line sensor",  G_SENS),
-  IT_SUB("Gap/T/Zone",   G_SPEC),
-  IT_SUB("System",       G_SYS),
-  IT_SUB("Extras",       G_EXT),
-  IT_SUB("Reset",        G_RST),
-  IT_ACT("SAVE",         ACT_SAVE),
+  IT_ACT("Run",          ACT_RUN),
+  IT_ACT("Calibration",  ACT_CAL),
+  IT_SUB("Track",        G_TRACK),
+  IT_SUB("Drive",        G_DRIVE),
+  IT_SUB("Tools",        G_TOOLS),
+  IT_SUB("Settings",     G_SET),
+  IT_ACT("Save",         ACT_SAVE),               // always the LAST row: set everything, then scroll down and save
 };
 
-const Item pidItems[] = {
+// ---- TRACK: everything the pre-run checklist needs ----
+const Item trackItems[] = {
   IT_ACT("< Back",       ACT_BACK),
-  IT_FLT("Kp",           kp,       0.005f, 0,     1,     3),
-  IT_FLT("Ki",           ki,       0.001f, 0,     0.1f,  3),
-  IT_FLT("Kd",           kd,       0.05f,  0,     5,     2),
-  IT_INT("Deadband",     deadband, 25,     0,     1000,  ""),
-  IT_FLT("Err filter",   errF,     0.05f,  0.05f, 1,     2),
-  IT_FLT("D filter",     dF,       0.05f,  0.05f, 1,     2),
-  IT_INT("Err limit",    rawErrLim, 100,   500,   3500,  ""),
-  IT_FLT("Turbo Kp",     kpT,      0.002f, 0,     0.2f,  3),
-  IT_FLT("Turbo Kd",     kdT,      0.05f,  0,     5,     2),
-  IT_INT("Turbo dead",   tbDead,   10,     0,     300,   ""),
-};
-
-const Item speedItems[] = {
-  IT_ACT("< Back",       ACT_BACK),
-  IT_INT("Base speed",   base,     5,  40,  255, ""),
-  IT_INT("Min speed",    minSpd,   5,  30,  255, ""),
-  IT_INT("Max speed",    maxSpd,   5,  60,  255, ""),
-  IT_INT("Accel step",   accel,    1,  1,   30,  ""),
-  IT_INT("Decel step",   decel,    1,  1,   50,  ""),
-  IT_INT("Wheel slew",   slew,     5,  5,   255, ""),
-};
-
-const Item turnItems[] = {
-  IT_ACT("< Back",       ACT_BACK),
-  IT_INT("Sharp err",    sharpErr,  50, 1500, 3500, ""),
-  IT_INT("Sharp outer",  sharpOut,  5,  0,    255,  ""),
-  IT_INT("Sharp inner",  sharpIn,   5,  -255, 0,    ""),
-  IT_INT("Pivot fast",   pivotFast, 5,  0,    255,  ""),
-  IT_INT("Pivot slow",   pivotSlow, 5,  -255, 255,  ""),
-  IT_U16("Corner time",  cornerMs,  50, 200,  3000, "ms"),
-  IT_INT("U-turn speed", uturnSpd,  5,  60,   255,  ""),
-};
-
-const Item sensItems[] = {
-  IT_ACT("< Back",       ACT_BACK),
-  IT_INT("Black level",  blackTh,   25, 200, 900,  ""),
-  IT_BOOL("Invert",      invert),
-  IT_BOOL("Reverse",     reverse),
-  IT_U16("Finish time",  finishMs,  10, 30,  1000, "ms"),
-  IT_CHO("Stop at end",  stopEnd,   1,  offOn),
-  IT_U8 ("Full bar",     wideFull,  1,  12,  16,   ""),
-  IT_U8 ("Finish cnt",   finishCnt, 1,  10,  16,   ""),
-};
-
-const Item specItems[] = {
-  IT_ACT("< Back",       ACT_BACK),
-  IT_U16("Gap time",     gapMs,       10, 0,   1000, "ms"),
-  IT_INT("Gap speed",    gapSpd,      5,  0,   255,  ""),
-  IT_CHO("T/branch",     jmode,       1,  jNames),
   IT_CHO("Priority",     priority,    2,  prioNames),
-  IT_CHO("White zone",   invOn,       1,  offOn),
-  IT_U8 ("WZ min black", invMinBlack, 1,  6,   15,   ""),
-  IT_U16("WZ hold",      invHold,     25, 50,  1000, "ms"),
+  IT_CHO("T Junction",    jmode,       1,  jNames),
+  IT_U16("Gap Time",     gapMs,       10, 0,   1000, "ms"),
+  IT_INT("Gap Speed",    gapSpd,      5,  0,   255,  ""),
+  IT_CHO("White Zone",   invOn,       1,  offOn),
+  IT_U8 ("Zone Min Black", invMinBlack, 1,  6,   15,   ""),
+  IT_U16("Zone Hold Time", invHold,     25, 50,  1000, "ms"),
+  IT_CHO("Stop At End",  stopEnd,     1,  offOn),
+  IT_U16("Finish Time",  finishMs,    10, 30,  1000, "ms"),
+  IT_U8 ("Finish Count",  finishCnt,   1,  10,  16,   ""),
+  IT_U8 ("Full Bar Sensors", wideFull,    1,  12,  16,   ""),
 };
 
-const Item sysItems[] = {
+// ---- DRIVE: how the robot drives (folders) ----
+const Item driveItems[] = {
   IT_ACT("< Back",       ACT_BACK),
-  IT_CHO("Motor L dir",  flipA,      1, dirNames),
-  IT_CHO("Motor R dir",  flipB,      1, dirNames),
-  IT_ACT("Motor test",   ACT_MTEST),
-  IT_INT("Cal speed",    calSpd,     5, 50, 200, ""),
-  IT_U8 ("Start delay",  startDelay, 1, 0,  5,   "s"),
-  IT_CHO("Live timer",   liveTimer,  1, offOn),
-  IT_ACT("Reset values", ACT_RESET),
+  IT_SUB("Presets",      G_PRE),
+  IT_SUB("Speed",        G_SPEED),
+  IT_SUB("PID",          G_PID),
+  IT_SUB("Turbo",        G_TURBO),
+  IT_SUB("Turns",        G_TURN),
+  IT_SUB("Brake",        G_BRAKE),
+  IT_SUB("Stability",    G_STAB),
+  IT_SUB("Race And Learn", G_RACE),
 };
 
-const Item extItems[] = {
+// ---- TOOLS: tests and results (no settings in here) ----
+const Item toolsItems[] = {
   IT_ACT("< Back",       ACT_BACK),
-  IT_CHO("Smart brake",  sbOn,      1, offOn),
-  IT_INT("Brake power",  sbPwr,     5, 20, 255, ""),
-  IT_U16("Brake time",   sbMs,      5, 5,  100, "ms"),
-  IT_INT("Brake drop",   sbDrop,    5, 10, 150, ""),
-  IT_ACT("Lap stats",    ACT_LAPS),
-  IT_ACT("Run report",   ACT_REPORT),
-  IT_ACT("Run graph",    ACT_GRAPH),
-  IT_CHO("Battery",      batOn,     1, offOn),
-  IT_U8 ("Cells (S)",    batCells,  1, 1,  4,   "S"),
-  IT_FLT("Div ratio",    batRatio,  0.01f, 1, 10, 2),
-  IT_INT("Warn below",   batWarn,   5, 0,  50,  "%"),
-  IT_CHO("Batt comp",    batComp,   1, offOn),
-  IT_ACT("Battery info", ACT_BAT),
+  IT_ACT("Sensor View",  ACT_VIEW),
+  IT_ACT("Motor Test",   ACT_MTEST),
+  IT_ACT("Button Test",  ACT_BTEST),
+  IT_ACT("Lap Statistics", ACT_LAPS),
+  IT_ACT("Run Report",   ACT_REPORT),
+  IT_ACT("Run Graph",    ACT_GRAPH),
+  IT_ACT("Battery Info", ACT_BAT),
 };
 
-const Item turboItems[] = {
+// ---- SETTINGS: hardware, start-up, battery, reset (folders) ----
+const Item setItems[] = {
   IT_ACT("< Back",       ACT_BACK),
-  IT_CHO("Turbo",        tbOn,      1,  offOn),
-  IT_INT("Turbo err",    tbErr,     25, 100, 800,  ""),
-  IT_U16("Turbo time",   tbMs,      10, 50,  500,  "ms"),
-  IT_INT("Turbo exit",   tbExit,    50, 200, 2500, ""),
-  IT_U8 ("Base end",     baseEnd,   5,  5,   90,   "%"),
-  IT_U8 ("Min start",    minStart,  5,  10,  100,  "%"),
-  IT_INT("Lock jump",    lockJump,  100, 600, 3000, ""),
-  IT_U16("Lock hold",    lockHold,  5,  0,   200,  "ms"),
-  IT_INT("Fork slew",    forkSlew,  25, 50,  1000, ""),
-  IT_CHO("Anti-wobble",  awOn,      1,  offOn),
-  IT_INT("AW cut",       awCut,     5,  0,   120,  ""),
-  IT_U16("AW hold",      awHold,    50, 100, 2000, "ms"),
+  IT_SUB("Sensor",       G_SENS),
+  IT_SUB("Motor",        G_MOTOR),
+  IT_SUB("Start-Up",      G_START),
+  IT_SUB("Battery",      G_BATT),
+  IT_SUB("Reset",        G_RST),
 };
 
+// ---- PRESETS: load first (most used), then store, then edit ----
 const Item preItems[] = {
   IT_ACT("< Back",       ACT_BACK),
-  IT_SUB("SAFE",         G_PS0),
-  IT_SUB("NORMAL",       G_PS1),
-  IT_SUB("FAST",         G_PS2),
-  IT_ACT("Load SAFE",    ACT_LOAD0),
-  IT_ACT("Load NORMAL",  ACT_LOAD1),
-  IT_ACT("Load FAST",    ACT_LOAD2),
-  IT_ACT("Load SMOOTH",  ACT_SMOOTH),
-  IT_ACT("Store SAFE",   ACT_STORE0),
-  IT_ACT("Store NORMAL", ACT_STORE1),
-  IT_ACT("Store FAST",   ACT_STORE2),
+  IT_ACT("Load Safe",    ACT_LOAD0),
+  IT_ACT("Load Normal",  ACT_LOAD1),
+  IT_ACT("Load Fast",    ACT_LOAD2),
+  IT_ACT("Load Smooth",  ACT_SMOOTH),
+  IT_ACT("Store Safe",   ACT_STORE0),
+  IT_ACT("Store Normal", ACT_STORE1),
+  IT_ACT("Store Fast",   ACT_STORE2),
+  IT_SUB("Edit Safe",    G_PS0),
+  IT_SUB("Edit Normal",  G_PS1),
+  IT_SUB("Edit Fast",    G_PS2),
 };
 
 // preset editors: the 7 values stored in each slot (names carry the slot for the SAVE list)
 #define PRESET_EDITOR(arr, tag, k, act)                                    \
   const Item arr[] = {                                                     \
     IT_ACT("< Back", ACT_BACK),                                            \
-    IT_INT(tag " Max",  pre[k].maxS,  5,      60, 255, ""),                \
-    IT_INT(tag " Base", pre[k].baseS, 5,      40, 255, ""),                \
-    IT_INT(tag " Min",  pre[k].minS,  5,      30, 255, ""),                \
+    IT_INT(tag " Max Speed",  pre[k].maxS,  5,      60, 255, ""),                \
+    IT_INT(tag " Base Speed", pre[k].baseS, 5,      40, 255, ""),                \
+    IT_INT(tag " Min Speed",  pre[k].minS,  5,      30, 255, ""),                \
     IT_FLT(tag " Kp",   pre[k].kp,    0.005f, 0,  1,    3),                \
     IT_FLT(tag " Kd",   pre[k].kd,    0.05f,  0,  5,    2),                \
-    IT_FLT(tag " TKp",  pre[k].kpT,   0.002f, 0,  0.2f, 3),                \
-    IT_FLT(tag " TKd",  pre[k].kdT,   0.05f,  0,  5,    2),                \
-    IT_ACT("Load now",  act),                                              \
+    IT_FLT(tag " Turbo Kp", pre[k].kpT,   0.002f, 0,  0.2f, 3),                \
+    IT_FLT(tag " Turbo Kd", pre[k].kdT,   0.05f,  0,  5,    2),                \
+    IT_ACT("Load Now",  act),                                              \
   }
 PRESET_EDITOR(ps0Items, "SAFE", 0, ACT_LOAD0);
-PRESET_EDITOR(ps1Items, "NORM", 1, ACT_LOAD1);
+PRESET_EDITOR(ps1Items, "NORMAL", 1, ACT_LOAD1);
 PRESET_EDITOR(ps2Items, "FAST", 2, ACT_LOAD2);
 
+const Item speedItems[] = {
+  IT_ACT("< Back",       ACT_BACK),
+  IT_INT("Base Speed",   base,     5,  40,  255, ""),
+  IT_INT("Minimum Speed", minSpd,   5,  30,  255, ""),
+  IT_INT("Maximum Speed", maxSpd,   5,  60,  255, ""),
+  IT_INT("Acceleration Step", accel,    1,  1,   30,  ""),
+  IT_INT("Deceleration Step", decel,    1,  1,   50,  ""),
+  IT_INT("Wheel Slew Rate", slew,     5,  5,   255, ""),
+};
+
+// ---- PID (normal driving only; the Turbo Kp / Kd live in the Turbo group) ----
+const Item pidItems[] = {
+  IT_ACT("< Back",       ACT_BACK),
+  IT_FLT("Kp",           kp,       0.005f, 0,     1,     3),
+  IT_FLT("Ki",           ki,       0.001f, 0,     0.1f,  3),
+  IT_FLT("Kd",           kd,       0.05f,  0,     5,     2),
+  IT_INT("Deadband",     deadband, 25,     0,     1000,  ""),
+  IT_FLT("Error Filter",  errF,     0.05f,  0.05f, 1,     2),
+  IT_FLT("Slope Filter",  dF,       0.05f,  0.05f, 1,     2),
+  IT_INT("Error Limit",   rawErrLim, 100,   500,   3500,  ""),
+};
+
+// ---- TURBO: on/off, when it starts / stops, its own PD, and the speed levels ----
+const Item turboItems[] = {
+  IT_ACT("< Back",       ACT_BACK),
+  IT_CHO("Turbo",        tbOn,      1,  offOn),
+  IT_INT("Turbo Error",  tbErr,     25, 100, 800,  ""),
+  IT_U16("Turbo Time",   tbMs,      10, 50,  500,  "ms"),
+  IT_INT("Turbo Exit",   tbExit,    50, 200, 2500, ""),
+  IT_FLT("Turbo Kp",     kpT,       0.002f, 0, 0.2f, 3),
+  IT_FLT("Turbo Kd",     kdT,       0.05f,  0, 5,    2),
+  IT_INT("Turbo Deadband", tbDead,    10, 0,   300,  ""),
+  IT_U8 ("Base Speed End", baseEnd,   5,  5,   90,   "%"),
+  IT_U8 ("Minimum Start", minStart,  5,  10,  100,  "%"),
+};
+
+// ---- TURNS: all corner behaviour ----
+const Item turnItems[] = {
+  IT_ACT("< Back",       ACT_BACK),
+  IT_INT("Sharp Error",  sharpErr,  50, 1500, 3500, ""),
+  IT_INT("Sharp Outer",  sharpOut,  5,  0,    255,  ""),
+  IT_INT("Sharp Inner",  sharpIn,   5,  -255, 0,    ""),
+  IT_INT("Pivot Fast",   pivotFast, 5,  0,    255,  ""),
+  IT_INT("Pivot Slow",   pivotSlow, 5,  -255, 255,  ""),
+  IT_U16("Corner Time",  cornerMs,  50, 200,  3000, "ms"),
+  IT_INT("U-Turn Speed", uturnSpd,  5,  60,   255,  ""),
+};
+
+// ---- BRAKE: the smart brake pulse ----
+const Item brakeItems[] = {
+  IT_ACT("< Back",       ACT_BACK),
+  IT_CHO("Smart Brake",  sbOn,      1,  offOn),
+  IT_INT("Brake Power",  sbPwr,     5,  20,   255,  ""),
+  IT_U16("Brake Time",   sbMs,      5,  5,    100,  "ms"),
+  IT_INT("Brake Drop",   sbDrop,    5,  10,   150,  ""),
+};
+
+// ---- STABILITY (line lock + anti-wobble): keeps the robot glued to the line and calms zig-zag ----
+const Item stabItems[] = {
+  IT_ACT("< Back",       ACT_BACK),
+  IT_INT("Lock Jump",    lockJump,  100, 600, 3000, ""),
+  IT_U16("Lock Hold",    lockHold,  5,  0,   200,  "ms"),
+  IT_INT("Fork Slew Rate", forkSlew,  25, 50,  1000, ""),
+  IT_CHO("Anti-Wobble",  awOn,      1,  offOn),
+  IT_INT("Wobble Cut",   awCut,     5,  0,   120,  ""),
+  IT_U16("Wobble Hold",  awHold,    50, 100, 2000, "ms"),
+};
+
+// ---- RACE / LEARN (RAM only, not saved) ----
+const Item raceItems[] = {
+  IT_ACT("< Back",       ACT_BACK),
+  {"Race Mode",  K_U8, 0, &raceMode,  1, 0,  2,   0, "", raceNames},
+  {"Start Speed", K_I,  0, &raceStart, 5, 40, 255, 0, "", nullptr},
+  {"Brake Distance", K_I,  0, &raceBrake, 5, 0,  300, 0, "", nullptr},
+};
+
+// ---- SETTINGS > SENSOR: how the sensor is read ----
+const Item sensItems[] = {
+  IT_ACT("< Back",       ACT_BACK),
+  IT_INT("Black Level",  blackTh,   25, 200, 900,  ""),
+  IT_BOOL("Invert",      invert),
+  IT_BOOL("Reverse",     reverse),
+  IT_ACT("Reset Calibration", ACT_CALRST),
+};
+
+// ---- SETTINGS > MOTOR ----
+const Item motorItems[] = {
+  IT_ACT("< Back",       ACT_BACK),
+  IT_CHO("Left Motor",    flipA,      1, dirNames),
+  IT_CHO("Right Motor",   flipB,      1, dirNames),
+  IT_ACT("Motor Test",   ACT_MTEST),
+};
+
+// ---- SETTINGS > START ----
+const Item startItems[] = {
+  IT_ACT("< Back",       ACT_BACK),
+  IT_INT("Calibration Speed", calSpd,     5, 50, 200, ""),
+  IT_U8 ("Start Delay",  startDelay, 1, 0,  5,   "s"),
+  IT_CHO("Live Timer",   liveTimer,  1, offOn),
+};
+
+// ---- SETTINGS > BATTERY ----
+const Item battItems[] = {
+  IT_ACT("< Back",       ACT_BACK),
+  IT_ACT("Battery Info", ACT_BAT),
+  IT_CHO("Battery Monitor", batOn,     1, offOn),
+  IT_U8 ("Cell Count",    batCells,  1, 1,  4,   "S"),
+  IT_FLT("Divider Ratio", batRatio,  0.01f, 1, 10, 2),
+  IT_INT("Warning Below", batWarn,   5, 0,  50,  "%"),
+  IT_CHO("Compensation",  batComp,   1, offOn),
+};
+
+// ---- SETTINGS > RESET ----
 const Item rstItems[] = {
   IT_ACT("< Back",         ACT_BACK),
-  IT_ACT("Undo changes",   ACT_UNDO),        // back to the last SAVE
-  IT_ACT("Reset defaults", ACT_RESET),       // factory values
-  IT_ACT("Reset presets",  ACT_PRESETRST),   // SAFE / NORMAL / FAST back to factory
+  IT_ACT("Undo Changes",   ACT_UNDO),        // back to the last SAVE
+  IT_ACT("Reset Defaults", ACT_RESET),       // factory values
+  IT_ACT("Reset Presets",  ACT_PRESETRST),   // SAFE / NORMAL / FAST back to factory
+};
+
+// ---- QUICK MENU (HOME screen, UP): the few things changed most often between runs.
+//      Same variables as in the other groups (no copies). It is skipped in the SAVE list. ----
+const Item quickItems[] = {
+  IT_ACT("< Back",       ACT_BACK),
+  IT_ACT("Run",          ACT_RUN),
+  IT_CHO("Priority",     priority,    2,  prioNames),
+  IT_CHO("T Junction",    jmode,       1,  jNames),
+  IT_CHO("White Zone",   invOn,       1,  offOn),
+  IT_CHO("Turbo",        tbOn,        1,  offOn),
+  IT_INT("Base Speed",   base,        5,  40,  255, ""),
+  {"Race Mode",  K_U8, 0, &raceMode,  1, 0,  2,   0, "", raceNames},
 };
 
 struct Menu { const char *title; const Item *items; uint8_t count; };
 #define MENU_OF(t, a) {t, a, (uint8_t)(sizeof(a) / sizeof(a[0]))}
-const Menu menus[] = {                    // order = GroupId
+const Menu menus[] = {                    // order = GroupId   (title = short name used in the "Drive > Turbo" path)
   MENU_OF("Venom LFR",           mainItems),
-  MENU_OF("PID TUNING",          pidItems),
-  MENU_OF("SPEED",               speedItems),
-  MENU_OF("TURNS / CORNER",      turnItems),
-  MENU_OF("LINE SENSOR",         sensItems),
-  MENU_OF("GAP / T / ZONE",      specItems),
-  MENU_OF("SYSTEM",              sysItems),
-  MENU_OF("EXTRAS",              extItems),
-  MENU_OF("TURBO / LOCK",        turboItems),
-  MENU_OF("PRESETS",             preItems),
-  MENU_OF("PRESET SAFE",         ps0Items),
-  MENU_OF("PRESET NORMAL",       ps1Items),
-  MENU_OF("PRESET FAST",         ps2Items),
-  MENU_OF("RESET",               rstItems),
+  MENU_OF("Track",               trackItems),
+  MENU_OF("Drive",               driveItems),
+  MENU_OF("Tools",               toolsItems),
+  MENU_OF("Settings",            setItems),
+  MENU_OF("Presets",             preItems),
+  MENU_OF("Safe",                ps0Items),
+  MENU_OF("Normal",              ps1Items),
+  MENU_OF("Fast",                ps2Items),
+  MENU_OF("Speed",               speedItems),
+  MENU_OF("PID",                 pidItems),
+  MENU_OF("Turbo",               turboItems),
+  MENU_OF("Turns",               turnItems),
+  MENU_OF("Brake",               brakeItems),
+  MENU_OF("Stability",           stabItems),
+  MENU_OF("Race And Learn",      raceItems),
+  MENU_OF("Sensor",              sensItems),
+  MENU_OF("Motor",               motorItems),
+  MENU_OF("Start-Up",            startItems),
+  MENU_OF("Battery",             battItems),
+  MENU_OF("Reset",               rstItems),
+  MENU_OF("Quick Menu",          quickItems),
 };
 const uint8_t MENU_COUNT = sizeof(menus) / sizeof(menus[0]);
 
-int curMenu = 0;
-int sel = 0;
-int menuTop = 0;
-int mainSel = 0;
-int preSel = 1;
+// navigation state: every group remembers where it was opened from, so "back" works at any depth
+int  curMenu = G_MAIN;
+int  sel = 0;
+int  menuTop = 0;
+uint8_t parentMenu[MENU_COUNT];           // group that opened this group
+int     parentSel[MENU_COUNT];            // cursor row in that parent (restored on back)
+bool onHome = true;                       // true = HOME status screen is shown, false = a menu
 
 // ---- value helpers ----
 bool isValue(const Item &it) { return it.kind >= K_F; }
@@ -2868,7 +3120,7 @@ void stepItem(const Item &it, int dir) {
 void printVal(const Item &it) {
   if (it.kind == K_SUB) { oled.print(">>"); return; }
   if (it.kind == K_ACT) {
-    if (it.id == ACT_CAL) oled.print(calibrated ? "done" : "needed");
+    if (it.id == ACT_CAL) oled.print(calibrated ? "DONE" : "NEEDED");
     return;
   }
   float v = getVal(it);
@@ -2882,10 +3134,10 @@ void printVal(const Item &it) {
 // The flash write stalls the CPU: afterwards the OLED is re-initialised and the buttons re-synced.
 void recoverDisplay() {
   oled.begin(SSD1306_SWITCHCAPVCC, 0x3C);
+  btnRecover();                                 // flash write can leave pins odd — restore keys
 }
 
 // ---------------- Save preview (what is being saved) ----------------
-// Shows every value that differs from flash ("name  old>new") + "Calibration NEW".
 // UP / DOWN = scroll, OK = save, LEFT = cancel.
 float getValFrom(const Item &it, const Settings &base) {
   const uint8_t *p = (const uint8_t *)&base + ((const uint8_t *)it.ptr - (const uint8_t *)&cfg);
@@ -2926,12 +3178,21 @@ const int MAX_CHANGES = 96;
 Change chg[MAX_CHANGES];
 int nChg = 0;
 
+// only items that live inside cfg are saved (Race mode / Start spd / Brake dist are RAM-only,
+// they are in their own group so they must be skipped here)
+static bool itemInCfg(const Item &it) {
+  const uint8_t *p = (const uint8_t *)it.ptr;
+  return p >= (const uint8_t *)&cfg && p < (const uint8_t *)&cfg + sizeof(Settings);
+}
+
 void buildChanges() {
   nChg = 0;
   for (uint8_t m = 1; m < MENU_COUNT; m++) {
+    if (m == G_QUICK) continue;                       // quick menu only repeats items that are listed elsewhere
     for (uint8_t i = 0; i < menus[m].count; i++) {
       const Item &it = menus[m].items[i];
       if (!isValue(it)) continue;
+      if (!itemInCfg(it)) continue;
       if (fabsf(getVal(it) - getValFrom(it, savedCfg)) > 0.0005f && nChg < MAX_CHANGES) {
         chg[nChg].m = m;
         chg[nChg].i = i;
@@ -2940,6 +3201,25 @@ void buildChanges() {
     }
   }
 }
+
+// ---- "not saved yet" markers for the menu (dot at the left edge of a row) ----
+static bool itemChanged(const Item &it) {
+  if (!isValue(it) || !itemInCfg(it)) return false;
+  return fabsf(getVal(it) - getValFrom(it, savedCfg)) > 0.0005f;
+}
+
+// true if anything inside this group (also sub-groups) differs from the saved data
+bool groupChanged(uint8_t g) {
+  const Menu &mn = menus[g];
+  for (uint8_t i = 0; i < mn.count; i++) {
+    const Item &it = mn.items[i];
+    if (it.kind == K_SUB) { if (groupChanged(it.id)) return true; }
+    else if (itemChanged(it)) return true;
+  }
+  return false;
+}
+
+bool anyChanged() { return calDirty || groupChanged(G_MAIN); }
 
 // true = user pressed OK (save), false = cancelled
 bool confirmSave() {
@@ -2966,18 +3246,18 @@ bool confirmSave() {
       oled.setTextSize(1);
       oled.setCursor(0, 0);
       if (total == 0) {
-        oled.print("SAVE");
+        oled.print("Save");
         oled.drawFastHLine(0, 9, 128, SSD1306_WHITE);
         if (memcmp(cfg.pre, savedCfg.pre, sizeof(cfg.pre)) != 0) {
-          oled.setCursor(0, 20); oled.print("Presets changed.");
-          oled.setCursor(0, 32); oled.print("OK = save them");
+          oled.setCursor(0, 20); oled.print("Presets Changed.");
+          oled.setCursor(0, 32); oled.print("Ok = Save Them");
         } else {
-          oled.setCursor(0, 20); oled.print("No new changes.");
-          oled.setCursor(0, 32); oled.print("Same as saved data.");
+          oled.setCursor(0, 20); oled.print("No New Changes.");
+          oled.setCursor(0, 32); oled.print("Same As Saved Data.");
         }
       } else {
         char hb[24];
-        snprintf(hb, sizeof(hb), "SAVING %d new", total);
+        snprintf(hb, sizeof(hb), "Saving %d New", total);
         oled.print(hb);
         oled.drawFastHLine(0, 9, 128, SSD1306_WHITE);
 
@@ -3011,10 +3291,10 @@ bool confirmSave() {
         }
       }
       oled.setCursor(0, 56);
-      oled.print(total > rows ? "^v scroll OK=save <" : "OK=save   <=cancel");
+      oled.print(total > rows ? "^v Scroll Ok=save <" : "Ok=save   <=cancel");
       oled.display();
     }
-    delay(5);
+    delay(1);
   }
   waitRelease(BTN_OK);
   resyncButtons();
@@ -3023,16 +3303,16 @@ bool confirmSave() {
 
 void saveWithNotice() {
   if (!confirmSave()) {
-    message("Save cancelled", "", 800);
+    message("Save Cancelled", "", 800);
     resyncButtons();
     return;
   }
-  message("Saving...", "Please wait", 0);
+  message("Saving...", "Please Wait", 0);
   bool ok = saveAll();
   recoverDisplay();
   if (ok) { savedCfg = cfg; calDirty = false; }
-  if (ok) message("Customize data", "is saved!", 1500);
-  else    message(USE_FLASH_SAVE ? "SAVE FAILED" : "Save disabled", saveErr, 2500);
+  if (ok) message("Customize Data", "Is Saved!", 1500);
+  else    message(USE_FLASH_SAVE ? "Save Failed" : "Save Disabled", saveErr, 2500);
   waitRelease(BTN_OK);
   resyncButtons();
 }
@@ -3064,35 +3344,86 @@ void editValue(const Item &it) {
       oled.print("range ");
       if (it.kind == K_F) { oled.print(it.lo, it.dec); oled.print(".."); oled.print(it.hi, it.dec); }
       else                { oled.print((long)it.lo);   oled.print(".."); oled.print((long)it.hi); }
-      oled.setCursor(0, 56); oled.print("</>:1 ^v:10 OK=done");
+      oled.setCursor(0, 56); oled.print("</>:1 ^v:10 Ok=done");
       oled.display();
     }
-    delay(5);
+    delay(1);
+  }
+  waitRelease(BTN_OK);
+  btnRecover();
+}
+
+// ---------------- Button test (Tools > Button test) ----------------
+// Shows, for every button, the RAW pin level (box filled = pin reads LOW = pressed) and how many
+// press events the menu code produced. Hold OK for 1 s to leave.
+//   box fills but count does not rise -> code problem
+//   box never fills when pressed      -> pin / switch / wiring problem (electrical)
+void buttonTest() {
+  btnRecover();
+  waitRelease(BTN_OK);
+  uint16_t cnt[5] = {0, 0, 0, 0, 0};
+  const char *nm[5] = {"UP", "LT", "OK", "RT", "DN"};
+  uint32_t okHold = 0, lastDraw = 0;
+  uint16_t leftLowTotal = 0;                 // times the LEFT pin was seen LOW (any sample)
+  while (true) {
+    scanButtons();
+    for (uint8_t i = 0; i < 5; i++) if (ev[i]) cnt[i]++;
+
+    if (!digitalRead(BTN_OK)) {
+      if (okHold == 0) okHold = millis();
+      if (millis() - okHold > 1000) break;
+    } else okHold = 0;
+
+    uint8_t lows = 0;                        // LEFT raw samples
+    for (uint8_t k = 0; k < 8; k++) { if (!digitalRead(BTN_LEFT)) lows++; delayMicroseconds(20); }
+    if (lows) leftLowTotal++;
+
+    if (millis() - lastDraw > 50) {
+      lastDraw = millis();
+      oled.clearDisplay();
+      oled.setTextSize(1);
+      oled.setTextColor(SSD1306_WHITE);
+      oled.setCursor(0, 0); oled.print("Button Test");
+      for (uint8_t i = 0; i < 5; i++) {
+        int x = i * 25 + 2;
+        oled.setCursor(x, 12); oled.print(nm[i]);
+        bool low = !digitalRead(btnPins[i]);
+        if (low) oled.fillRect(x, 22, 18, 10, SSD1306_WHITE);
+        else     oled.drawRect(x, 22, 18, 10, SSD1306_WHITE);
+        oled.setCursor(x, 36); oled.print(cnt[i]);
+      }
+      char b[24];
+      snprintf(b, sizeof(b), "LT raw %u/8 seen %u", lows, leftLowTotal);
+      oled.setCursor(0, 48); oled.print(b);
+      oled.setCursor(0, 57); oled.print("Hold Ok 1s = Exit");
+      oled.display();
+    }
+    delay(2);
   }
   waitRelease(BTN_OK);
   resyncButtons();
 }
 
-// ---------------- Motor test (System menu) ----------------
+// ---------------- Motor test (Tools / Settings > Motor) ----------------
 void motorTest() {
   waitRelease(BTN_OK);
-  message("MOTOR TEST", "Lift the robot!", 0);
-  oled.setCursor(0, 40); oled.print("OK=start other=back"); oled.display();
+  message("Motor Test", "Lift The Robot!", 0);
+  oled.setCursor(0, 40); oled.print("Ok=start Other=back"); oled.display();
   resyncButtons();
   while (true) {
     scanButtons();
     if (ev[B_OK]) break;
     if (ev[B_UP] || ev[B_LEFT] || ev[B_RIGHT] || ev[B_DOWN]) { resyncButtons(); return; }
-    delay(5);
+    delay(1);
   }
   waitRelease(BTN_OK);
 
-  const char *stepName[4] = {"LEFT wheel fwd", "RIGHT wheel fwd", "BOTH fwd", "BOTH back"};
+  const char *stepName[4] = {"Left Wheel Fwd", "Right Wheel Fwd", "Both Fwd", "Both Back"};
   const int spd[4][2] = {{120, 0}, {0, 120}, {120, 120}, {-120, -120}};
   digitalWrite(STBY, HIGH);
   for (uint8_t k = 0; k < 4; k++) {
-    message("MOTOR TEST", stepName[k], 0);
-    oled.setCursor(0, 40); oled.print("OK = stop"); oled.display();
+    message("Motor Test", stepName[k], 0);
+    oled.setCursor(0, 40); oled.print("Ok = Stop"); oled.display();
     drive(spd[k][0], spd[k][1]);
     bool stop = false;
     uint32_t t0 = millis();
@@ -3106,49 +3437,48 @@ void motorTest() {
   }
   brakeMotors();
   waitRelease(BTN_OK);
-  message("Wrong direction?", "Change Motor L/R dir", 1500);
+  message("Wrong Direction?", "Settings > Motor", 1500);
   resyncButtons();
 }
 
-// ---------------- Reset / undo (Reset menu) ----------------
+// ---------------- Reset / undo (Settings > Reset) ----------------
 // Invert / Reverse / Motor dir / battery wiring belong to the hardware and are always kept.
 void resetValues() {
   waitRelease(BTN_OK);
-  if (!askYes("RESET all values?", "Calibration kept")) return;
+  if (!askYes("Reset All Values?", "Calibration Kept")) return;
   bool inv = cfg.invert, rev = cfg.reverse;
   uint8_t fa = cfg.flipA, fb = cfg.flipB;
   uint8_t bc = cfg.batCells; float br = cfg.batRatio;
   cfg = Settings();
   cfg.invert = inv; cfg.reverse = rev; cfg.flipA = fa; cfg.flipB = fb;
   cfg.batCells = bc; cfg.batRatio = br;
-  message("Defaults loaded", "SAVE to keep them", 1300);
+  message("Defaults Loaded", "Save To Keep Them", 1300);
   resyncButtons();
 }
 
 // back to the values of the LAST SAVE (RAM only; flash is not touched)
 void undoChanges() {
   waitRelease(BTN_OK);
-  if (!askYes("UNDO all changes?", "Back to last SAVE")) return;
+  if (!askYes("Undo All Changes?", "Back To Last Save")) return;
   bool inv = cfg.invert, rev = cfg.reverse;
   uint8_t fa = cfg.flipA, fb = cfg.flipB;
   cfg = savedCfg;
   cfg.invert = inv; cfg.reverse = rev; cfg.flipA = fa; cfg.flipB = fb;
-  message("Restored", "last saved values", 1300);
+  message("Restored", "Last Saved Values", 1300);
   resyncButtons();
 }
 
 // SAFE / NORMAL / FAST back to the factory values (RAM only until SAVE)
 void resetPresets() {
   waitRelease(BTN_OK);
-  if (!askYes("RESET presets?", "SAFE NORMAL FAST")) return;
+  if (!askYes("Reset Presets?", "Safe Normal Fast")) return;
   Settings d;
   for (uint8_t i = 0; i < 3; i++) cfg.pre[i] = d.pre[i];
-  message("Presets reset", "SAVE to keep them", 1300);
+  message("Presets Reset", "Save To Keep Them", 1300);
   resyncButtons();
 }
 
-// ---------------- Battery info screen (Extras > Battery info) ----------------
-// Compare with a multimeter and change the divider ratio until it matches.
+// ---------------- Battery info screen (Tools > Battery info) ----------------
 void batteryScreen() {
   waitRelease(BTN_OK);
   resyncButtons();
@@ -3174,18 +3504,18 @@ void batteryScreen() {
       oled.clearDisplay();
       oled.setTextColor(SSD1306_WHITE);
       oled.setTextSize(1);
-      oled.setCursor(0, 0);  oled.print("BATTERY");
+      oled.setCursor(0, 0);  oled.print("Battery");
       oled.drawFastHLine(0, 9, 128, SSD1306_WHITE);
       oled.setTextSize(2);
       oled.setCursor(0, 14);
       if (batValid) { oled.print(vb); oled.print(" "); oled.print(batPct); oled.print("%"); }
-      else          oled.print("NO BAT");
+      else          oled.print("No Bat");
       oled.setTextSize(1);
       oled.setCursor(0, 34);
       if (batValid) { oled.print(cfg.batCells); oled.print("S Li-ion estimate"); }
       else          { oled.print("pin reads "); oled.print(vb); oled.print(" (check PB1)"); }
       oled.setCursor(0, 44); oled.print("Ratio "); oled.print(cfg.batRatio, 2);
-      oled.setCursor(0, 56); oled.print("^v:.05 <>:.01 OK=back");
+      oled.setCursor(0, 56); oled.print("^v:.05 <>:.01 Ok=back");
       oled.display();
     }
     delay(5);
@@ -3194,14 +3524,14 @@ void batteryScreen() {
   resyncButtons();
 }
 
-// ---------------- Lap stats screen (Extras > Lap stats) ----------------
+// ---------------- Lap stats screen (Tools > Lap stats) ----------------
 void lapScreen() {
   waitRelease(BTN_OK);
   resyncButtons();
   bool redraw = true;
   while (true) {
     scanButtons();
-    if (ev[B_OK]) break;
+    if (ev[B_OK] || ev[B_LEFT]) break;           // OK or LEFT = back
     if (ev[B_UP]) { lapCount = 0; lastLapMs = 0; prevLapMs = 0; bestLapMs = 0; redraw = true; }
     if (redraw) {
       redraw = false;
@@ -3209,37 +3539,38 @@ void lapScreen() {
       oled.clearDisplay();
       oled.setTextColor(SSD1306_WHITE);
       oled.setTextSize(1);
-      oled.setCursor(0, 0);  oled.print("LAP STATS");
+      oled.setCursor(0, 0);  oled.print("Lap Stats");
       oled.drawFastHLine(0, 9, 128, SSD1306_WHITE);
       oled.setCursor(0, 14); oled.print("Laps done: "); oled.print(lapCount);
       if (lapCount == 0) {
-        oled.setCursor(0, 28); oled.print("No finished lap yet");
+        oled.setCursor(0, 28); oled.print("No Finished Lap Yet");
       } else {
         fmtTime(lastLapMs, b, sizeof(b));
         oled.setCursor(0, 26); oled.print("Last "); oled.print(b);
         fmtTime(bestLapMs, b, sizeof(b));
         oled.setCursor(0, 38); oled.print("Best "); oled.print(b);
       }
-      oled.setCursor(0, 56); oled.print("UP=reset   OK=back");
+      oled.setCursor(0, 56); oled.print("Up=reset  Ok/< Back");
       oled.display();
     }
     delay(5);
   }
   waitRelease(BTN_OK);
+  waitRelease(BTN_LEFT);
   resyncButtons();
 }
 
-// ---------------- Run report screen (Extras > Run report) ----------------
+// ---------------- Run report screen (Tools > Run report) ----------------
 void reportScreen() {
   waitRelease(BTN_OK);
   char b[28], t[16];
   oled.clearDisplay();
   oled.setTextColor(SSD1306_WHITE);
   oled.setTextSize(1);
-  oled.setCursor(0, 0);  oled.print("RUN REPORT");
+  oled.setCursor(0, 0);  oled.print("Run Report");
   oled.drawFastHLine(0, 9, 128, SSD1306_WHITE);
   if (!rs.valid) {
-    oled.setCursor(0, 24); oled.print("No run yet");
+    oled.setCursor(0, 24); oled.print("No Run Yet");
   } else {
     const char *why[3] = {"STOPPED", "FINISH", "LOST"};
     fmtTime(rs.timeMs, t, sizeof(t));
@@ -3258,14 +3589,12 @@ void reportScreen() {
     snprintf(b, sizeof(b), "Loop %lu/%lu ov%lu", avg, (unsigned long)rs.maxUs, (unsigned long)rs.overruns);
     oled.setCursor(0, 48); oled.print(b);
   }
-  oled.setCursor(0, 57); oled.print("OK = back");
+  oled.setCursor(0, 57); oled.print("Ok / < = Back");
   oled.display();
-  while (digitalRead(BTN_OK)) delay(10);
-  waitRelease(BTN_OK);
-  resyncButtons();
+  waitExitKey();                                 // OK or LEFT = back
 }
 
-// ---------------- Run graph screen (Extras > Run graph) ----------------
+// ---------------- Run graph screen (Tools > Run graph) ----------------
 // error trace (up = line on the right). Bottom marks: turbo / lock reject / line lost
 void graphScreen() {
   waitRelease(BTN_OK);
@@ -3288,7 +3617,7 @@ void graphScreen() {
       oled.setTextColor(SSD1306_WHITE);
       oled.setTextSize(1);
       oled.setCursor(0, 0);
-      if (logCount == 0) oled.print("No run data");
+      if (logCount == 0) oled.print("No Run Data  Ok=back");
       else {
         oled.print("t~");
         oled.print((logTotal - logCount + off) * LOG_EVERY * (LOOP_US / 1000000.0f), 1);
@@ -3319,8 +3648,8 @@ void loadPreset(uint8_t i) {                 // use now (RAM). SAVE keeps it aft
   cfg.kp = p.kp; cfg.kd = p.kd; cfg.kpT = p.kpT; cfg.kdT = p.kdT;
   fixSpeeds();
   waitRelease(BTN_OK);
-  message("Preset loaded:", preNames[i], 900);
-  message("Ready - press RUN", "SAVE = keep it", 900);
+  message("Preset Loaded:", preNames[i], 900);
+  message("Ready - Press Run", "Save = Keep It", 900);
 }
 
 // ESP32 v3 driving feel: no turbo, same PID, speed falls evenly with the curve
@@ -3344,7 +3673,7 @@ void loadSmooth() {
   oled.clearDisplay();
   oled.setTextColor(SSD1306_WHITE);
   oled.setTextSize(1);
-  oled.setCursor(0, 0);   oled.print("SMOOTH   Turbo OFF");
+  oled.setCursor(0, 0);   oled.print("Smooth   Turbo Off");
   oled.drawFastHLine(0, 9, 128, SSD1306_WHITE);
   oled.setCursor(0, 13);  oled.print("Kp "); oled.print(v.kp, 3);
   oled.setCursor(0, 23);  oled.print("Ki "); oled.print(v.ki, 3);
@@ -3354,22 +3683,22 @@ void loadSmooth() {
   oled.setCursor(68, 33); oled.print("Min  "); oled.print(v.minSpd);
   oled.fillRect(0, 50, 44, 13, SSD1306_WHITE);        // APPLY button
   oled.setTextColor(SSD1306_BLACK);
-  oled.setCursor(7, 53);  oled.print("APPLY");
+  oled.setCursor(7, 53);  oled.print("Apply");
   oled.setTextColor(SSD1306_WHITE);
-  oled.setCursor(50, 53); oled.print("OK   <=back");
+  oled.setCursor(50, 53); oled.print("Ok   <=back");
   oled.display();
 
   while (true) {
     scanButtons();
     if (ev[B_OK]) break;
     if (ev[B_LEFT]) { waitRelease(BTN_LEFT); resyncButtons(); return; }
-    delay(5);
+    delay(1);
   }
   waitRelease(BTN_OK);
   fillSmooth(cfg);
   fixSpeeds();
-  message("Preset applied:", "SMOOTH", 900);
-  message("Ready - press RUN", "SAVE = keep it", 900);
+  message("Preset applied:", "Smooth", 900);
+  message("Ready - Press Run", "Save = Keep It", 900);
   resyncButtons();
 }
 
@@ -3378,33 +3707,37 @@ void storePreset(uint8_t i) {                // remember the current values in t
   p.maxS = cfg.maxSpd; p.baseS = cfg.base; p.minS = cfg.minSpd;
   p.kp = cfg.kp; p.kd = cfg.kd; p.kpT = cfg.kpT; p.kdT = cfg.kdT;
   waitRelease(BTN_OK);
-  message("Preset stored:", preNames[i], 900);
-  message("Press SAVE to", "write it to flash", 900);
+  message("Preset Stored:", preNames[i], 900);
+  message("Press Save To", "Write It To Flash", 900);
 }
 
 // ---------------- Navigation ----------------
+// Every group remembers which group opened it and which row was selected there,
+// so "back" returns to the right place at any depth (Drive > Presets > Edit SAFE > ...).
 void enterGroup(uint8_t g) {
-  if (curMenu == G_PRE) preSel = sel;
-  else                  mainSel = sel;
+  parentMenu[g] = (uint8_t)curMenu;
+  parentSel[g]  = sel;
   curMenu = g;
   sel = 1;                               // row 0 = "< Back"
   menuTop = 0;
 }
 
-void backToMain() {
-  curMenu = 0;
-  sel = mainSel;
-  menuTop = 0;
-}
-
-void goBack() {                          // preset editor -> Presets menu, any other group -> main menu
-  if (curMenu >= G_PS0 && curMenu <= G_PS2) {
-    curMenu = G_PRE;
-    sel = preSel;
-    menuTop = 0;
-  } else {
-    backToMain();
+void goBack() {
+  if (curMenu == G_MAIN) {               // main menu -> HOME screen
+    onHome = true;
+    return;
   }
+  if (curMenu == G_QUICK) {              // quick menu was opened from HOME -> back to HOME
+    curMenu = G_MAIN;
+    sel = 0;
+    menuTop = 0;
+    onHome = true;
+    return;
+  }
+  uint8_t p = parentMenu[curMenu];
+  sel = parentSel[curMenu];
+  curMenu = p;
+  menuTop = 0;
 }
 
 void doAction(uint8_t id) {
@@ -3419,6 +3752,7 @@ void doAction(uint8_t id) {
     case ACT_SAVE:  saveWithNotice(); break;
     case ACT_BACK:  waitRelease(BTN_OK); goBack(); break;
     case ACT_MTEST: motorTest();      break;
+    case ACT_BTEST: buttonTest();     break;
     case ACT_RESET: resetValues();    break;
     case ACT_UNDO:  undoChanges();    break;
     case ACT_PRESETRST: resetPresets(); break;
@@ -3430,7 +3764,20 @@ void doAction(uint8_t id) {
     case ACT_LOAD0: case ACT_LOAD1: case ACT_LOAD2:    loadPreset(id - ACT_LOAD0);   break;
     case ACT_STORE0: case ACT_STORE1: case ACT_STORE2: storePreset(id - ACT_STORE0); break;
   }
-  resyncButtons();
+  btnRecover();                                   // every action leaves keys clean
+}
+
+// value of a row as text (for the right-aligned column of the menu)
+static void valStr(const Item &it, char *out, size_t n) {
+  out[0] = 0;
+  if (it.kind == K_SUB) { snprintf(out, n, ">>"); return; }
+  if (it.kind == K_ACT) {
+    if (it.id == ACT_CAL) snprintf(out, n, "%s", calibrated ? "DONE" : "NEEDED");
+    return;
+  }
+  char t[16];
+  fmtVal(it, getVal(it), t, sizeof(t));
+  snprintf(out, n, "%s%s", t, it.unit);
 }
 
 void drawMenu() {
@@ -3445,13 +3792,28 @@ void drawMenu() {
   oled.clearDisplay();
   oled.setTextSize(1);
   oled.setTextColor(SSD1306_WHITE);
+
+  // title = where you are ("Drive > Turbo"), position "3/7" on the right
+  char pos[8];
+  pos[0] = 0;
+  if (curMenu != G_MAIN) snprintf(pos, sizeof(pos), "%d/%d", sel + 1, mn.count);
+  int avail = 21 - (int)strlen(pos) - (pos[0] ? 1 : 0);
+  char title[32];
+  snprintf(title, sizeof(title), "%s", mn.title);
+  if (curMenu != G_MAIN && curMenu != G_QUICK) {
+    uint8_t p = parentMenu[curMenu];
+    if (p != G_MAIN) {
+      char t2[32];
+      snprintf(t2, sizeof(t2), "%s > %s", menus[p].title, mn.title);
+      if ((int)strlen(t2) <= avail) snprintf(title, sizeof(title), "%s", t2);
+    }
+  }
+  if ((int)strlen(title) > avail) title[avail] = 0;
   oled.setCursor(0, 0);
-  oled.print(mn.title);
-  if (curMenu != 0) {                    // position "3/7" on the right
-    char b[8];
-    snprintf(b, sizeof(b), "%d/%d", sel + 1, mn.count);
-    oled.setCursor(128 - 6 * strlen(b), 0);
-    oled.print(b);
+  oled.print(title);
+  if (pos[0]) {
+    oled.setCursor(128 - 6 * strlen(pos), 0);
+    oled.print(pos);
   }
   oled.drawFastHLine(0, 9, 128, SSD1306_WHITE);
 
@@ -3465,8 +3827,23 @@ void drawMenu() {
     } else {
       oled.setTextColor(SSD1306_WHITE);
     }
-    oled.setCursor(2, y);  oled.print(it.name);
-    oled.setCursor(80, y); printVal(it);
+
+    bool changed = false;                // "not saved yet" dot at the left edge
+    if (it.kind == K_SUB)                changed = groupChanged(it.id);
+    else if (it.kind == K_ACT)           changed = (it.id == ACT_SAVE) && anyChanged();
+    else                                 changed = itemChanged(it);
+    if (changed) oled.fillRect(0, y + 2, 2, 4, (idx == sel) ? SSD1306_BLACK : SSD1306_WHITE);
+
+    char vs[16];                         // value text, right-aligned, so long full names fit
+    valStr(it, vs, sizeof(vs));
+    int vlen = (int)strlen(vs);
+    int maxName = (123 - 3 - 6 * vlen) / 6;
+    char nm[24];
+    snprintf(nm, sizeof(nm), "%s", it.name);
+    if (maxName < 1) maxName = 1;
+    if ((int)strlen(nm) > maxName) nm[maxName] = 0;
+    oled.setCursor(3, y);             oled.print(nm);
+    oled.setCursor(123 - 6 * vlen, y); oled.print(vs);
   }
   oled.setTextColor(SSD1306_WHITE);
 
@@ -3478,15 +3855,94 @@ void drawMenu() {
   oled.display();
 }
 
+// ---------------- HOME screen: everything to check before a run, at a glance ----------------
+//  Same look as the menu. UP / DOWN = scroll (nothing can be changed here).
+//  The LAST row "Main Menu = Ok" is the way out. OK / RIGHT = main menu, LEFT = quick menu.
+//  "*" after the title = something is not saved yet
+const uint8_t HOME_ROWS = 7;          // 6 status rows + "Main Menu = Ok"
+uint8_t homeSel = 0;                  // cursor (white bar)
+uint8_t homeTop = 0;
+
+void drawHome() {
+  const uint8_t rows = 6;
+  char b[24];
+
+  if (homeSel < homeTop)         homeTop = homeSel;
+  if (homeSel >= homeTop + rows) homeTop = homeSel - rows + 1;
+  uint8_t maxTop = HOME_ROWS - rows;
+  if (homeTop > maxTop) homeTop = maxTop;
+
+  oled.clearDisplay();
+  oled.setTextSize(1);
+  oled.setTextColor(SSD1306_WHITE);
+
+  oled.setCursor(0, 0);
+  oled.print(anyChanged() ? "Venom LFR *" : "Venom LFR");
+  if (cfg.batOn && batValid) {
+    char v[12];
+    fmtBatV(v, sizeof(v));
+    snprintf(b, sizeof(b), "%s %d%%", v, batPct);
+  } else {
+    snprintf(b, sizeof(b), "No Battery");
+  }
+  oled.setCursor(128 - 6 * strlen(b), 0);
+  oled.print(b);
+  oled.drawFastHLine(0, 9, 128, SSD1306_WHITE);
+
+  const char *lab[HOME_ROWS] = {"Calibration", "Priority", "T Junction", "White Zone", "Turbo", "Base Speed", "Main Menu = OK"};
+  char val[HOME_ROWS][12];
+  snprintf(val[0], sizeof(val[0]), "%s", calibrated ? "OK" : "NEEDED");
+  snprintf(val[1], sizeof(val[1]), "%s", prioNames[cfg.priority > 2 ? 0 : cfg.priority]);
+  snprintf(val[2], sizeof(val[2]), "%s", jNames[cfg.jmode > 1 ? 0 : cfg.jmode]);
+  snprintf(val[3], sizeof(val[3]), "%s", cfg.invOn ? "ON" : "OFF");
+  snprintf(val[4], sizeof(val[4]), "%s", cfg.tbOn ? "ON" : "OFF");
+  snprintf(val[5], sizeof(val[5]), "%d", cfg.base);
+  val[6][0] = 0;
+  for (uint8_t r = 0; r < rows; r++) {
+    uint8_t idx = homeTop + r;
+    int y = 11 + r * 9;
+    if (idx == homeSel) {                            // cursor row = white bar, black text
+      oled.fillRect(0, y - 1, 124, 9, SSD1306_WHITE);
+      oled.setTextColor(SSD1306_BLACK);
+    } else {
+      oled.setTextColor(SSD1306_WHITE);
+    }
+    oled.setCursor(3, y);                         oled.print(lab[idx]);
+    oled.setCursor(123 - 6 * strlen(val[idx]), y); oled.print(val[idx]);
+  }
+  oled.setTextColor(SSD1306_WHITE);
+
+  int th = 53 * rows / HOME_ROWS;                    // scroll bar
+  int ty = 11 + (53 - th) * homeTop / maxTop;
+  oled.fillRect(126, ty, 2, th, SSD1306_WHITE);
+  oled.display();
+}
+
+// start-up splash: white screen, black text
+void bootMessage(const char *l1, const char *l2, uint16_t ms) {
+  oled.clearDisplay();
+  oled.fillRect(0, 0, 128, 64, SSD1306_WHITE);
+  oled.setTextColor(SSD1306_BLACK);
+  oled.setTextSize(2);
+  oled.setCursor(10, 14); oled.print(l1);
+  oled.setTextSize(1);
+  oled.setCursor(10, 42); oled.print(l2);
+  oled.display();
+  oled.setTextColor(SSD1306_WHITE);
+  delay(ms);
+}
+
 // ---------------- Setup / loop ----------------
 void setup() {
   pinMode(PWMA, OUTPUT); pinMode(AIN1, OUTPUT); pinMode(AIN2, OUTPUT);
   pinMode(PWMB, OUTPUT); pinMode(BIN1, OUTPUT); pinMode(BIN2, OUTPUT);
   pinMode(STBY, OUTPUT); digitalWrite(STBY, LOW);
-  analogWriteFrequency(20000);                          // delete this line if it errors
+#if USE_PWM_FREQ
+  analogWriteFrequency(20000);                          // delete this line if it errors (or set USE_PWM_FREQ 0)
+#endif
   analogWrite(PWMA, 0); analogWrite(PWMB, 0);
 
-  for (uint8_t i = 0; i < 5; i++) pinMode(btnPins[i], INPUT_PULLUP);
+  buttonsAsInputs();                              // INPUT_PULLUP on all 5 keys
 
   pinMode(MUX_S0, OUTPUT); pinMode(MUX_S1, OUTPUT);
   pinMode(MUX_S2, OUTPUT); pinMode(MUX_S3, OUTPUT);
@@ -3504,23 +3960,59 @@ void setup() {
   Wire.setClock(400000);
   oled.begin(SSD1306_SWITCHCAPVCC, 0x3C);
 
-  if (loadAll()) message("Venom LFR", "Settings loaded", 800);
-  else           message("Venom LFR", "Calibrate first", 800);
+  if (loadAll()) bootMessage("Venom LFR", "Settings Loaded", 1000);
+  else           bootMessage("Venom LFR", "Calibration Needed", 1000);
 
   fixSpeeds();                                          // also covers the "nothing saved yet" case
   savedCfg = cfg;
   updateBattery(true);
+  for (uint8_t i = 0; i < MENU_COUNT; i++) { parentMenu[i] = G_MAIN; parentSel[i] = 0; }
+  curMenu = G_MAIN; sel = 0; menuTop = 0; onHome = true;   // start on the HOME screen
+  btnRecover();                                         // pins + edge state after PWM/OLED init
 }
 
 void loop() {
   static bool dirty = true;
-  static uint32_t lastBat = 0;
+  static uint32_t lastBat = 0, lastHome = 0;
   scanButtons();
 
   if (cfg.batOn && millis() - lastBat > 1000) {
     lastBat = millis();
     updateBattery(false);
   }
+
+  // ---- HOME screen ----
+  if (onHome) {
+    if (ev[B_OK]) {                                     // open the main menu
+      waitRelease(BTN_OK);
+      onHome = false; curMenu = G_MAIN; menuTop = 0;
+      resyncButtons();
+      dirty = true;
+    } else if (ev[B_RIGHT]) {
+      waitRelease(BTN_RIGHT);
+      onHome = false; curMenu = G_MAIN; menuTop = 0;
+      resyncButtons();
+      dirty = true;
+    } else if (ev[B_LEFT]) {                            // quick menu (moved from UP: UP / DOWN now scroll)
+      waitRelease(BTN_LEFT);
+      onHome = false; curMenu = G_QUICK; sel = 2; menuTop = 0;   // row 2 = Priority (not RUN)
+      resyncButtons();
+      dirty = true;
+    } else if (ev[B_UP]) {                              // scroll up (view only)
+      homeSel = (homeSel + HOME_ROWS - 1) % HOME_ROWS;
+      dirty = true;
+    } else if (ev[B_DOWN]) {                            // scroll down (view only)
+      homeSel = (homeSel + 1) % HOME_ROWS;
+      dirty = true;
+    } else if (dirty || millis() - lastHome > 500) {
+      lastHome = millis();
+      drawHome();
+      dirty = false;
+    }
+    delay(1);
+    return;
+  }
+
   const Menu &mn = menus[curMenu];
   const Item &it = mn.items[sel];
 
@@ -3531,8 +4023,8 @@ void loop() {
     else                  stepItem(it, +1);           // value +
     dirty = true;
   } else if (ev[B_LEFT]) {
-    if (isValue(it))       stepItem(it, -1);          // value -
-    else if (curMenu != 0) goBack();                  // LEFT on an action row = back
+    if (isValue(it)) stepItem(it, -1);                // value -
+    else            goBack();                        // LEFT on an action row / group = back (main menu: HOME)
     dirty = true;
   } else if (ev[B_OK]) {
     if (it.kind == K_SUB)      { waitRelease(BTN_OK); enterGroup(it.id); resyncButtons(); }
@@ -3541,6 +4033,6 @@ void loop() {
     else                       editValue(it);         // number -> big edit screen
     dirty = true;
   }
-  if (dirty) { drawMenu(); dirty = false; }
-  delay(5);
+  if (dirty) { if (!onHome) drawMenu(); dirty = !onHome ? false : true; }
+  delay(1);
 }
