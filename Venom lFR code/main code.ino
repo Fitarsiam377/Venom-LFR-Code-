@@ -4,6 +4,9 @@
 //
 //  v15n = v15m with a NEW USER-FRIENDLY MENU. Run logic, PID, sensors, flash layout: UNCHANGED.
 //
+//  CALIBRATION SPIN: ONE full turn clockwise (no anticlockwise, no "range 200" stop rule). The robot ends on the line
+//  it started on. Tune with CAL_SPIN_PCT (speed) above autoCalibrate().
+//
 //  BUTTONS (v15n-b): rewritten to match the small test code that works on the right button (PA8)
 //   - pins: LEFT = PB14, RIGHT = PA8
 //   - read = plain digitalRead(pin) == LOW (INPUT_PULLUP). No 3-sample vote, no delayMicroseconds
@@ -970,6 +973,195 @@ void detectPolarity() {
   else polUnsure = true;
 }
 
+// ---- CALIBRATION SPIN: ONE full turn CLOCKWISE, the robot ends on the line it started on ----
+//  - no "range >= 200" stop rule: the robot always makes a whole turn, so every sensor sees line AND floor
+//  - the turn is measured with the sensors themselves (the line moving across the sensor bar), no encoder needed
+//  - when the line comes back from the other side it is centred under the middle sensors = start position
+#define CAL_SPIN_PCT     130     // spin speed = Calibration Speed x this %  (100 = same as before)
+#define CAL_SENSOR_DEG   4.5f    // angle between two neighbouring sensors seen from the wheel axle (only used to tell
+                                 // "half turn" from "full turn", a rough value is enough)
+#define CAL_SPIN_MAX_MS  5000    // safety: longest time of the turn
+#define CAL_FALLBACK_MS  2200    // no line under the sensors at the start: plain timed turn (not measured)
+#define CAL_CENTER_MS    1800    // safety: max time of the final centring
+
+static void calSample() {                        // one reading -> min / max / histogram
+  readSensors();
+  for (uint8_t i = 0; i < NUM_SENSORS; i++) {
+    if (raw[i] < tMin[i]) tMin[i] = raw[i];
+    if (raw[i] > tMax[i]) tMax[i] = raw[i];
+    calHist[i][raw[i] >> 6]++;
+  }
+}
+
+static int   calSign = 0;                        // -1 = line reads LOWER than the floor, +1 = HIGHER
+static float calContrast = 0;                    // line - floor difference seen at the start
+
+static float calMedianOf(const float *src) {
+  float t[NUM_SENSORS];
+  memcpy(t, src, sizeof(t));
+  for (uint8_t i = 1; i < NUM_SENSORS; i++) {
+    float k = t[i]; int j = i - 1;
+    while (j >= 0 && t[j] > k) { t[j + 1] = t[j]; j--; }
+    t[j + 1] = k;
+  }
+  return (t[NUM_SENSORS / 2 - 1] + t[NUM_SENSORS / 2]) / 2.0f;
+}
+
+// looks at what the sensors see BEFORE the robot moves: is there a line under the middle sensors?
+static bool calStartView() {
+  float avg[NUM_SENSORS];
+  for (uint8_t i = 0; i < NUM_SENSORS; i++) avg[i] = 0;
+  for (uint8_t k = 0; k < 6; k++) {
+    calSample();
+    for (uint8_t i = 0; i < NUM_SENSORS; i++) avg[i] += (float)raw[i];
+  }
+  for (uint8_t i = 0; i < NUM_SENSORS; i++) avg[i] /= 6.0f;
+  float med = calMedianOf(avg);
+
+  float best = 0;
+  calSign = 0;
+  for (uint8_t i = 5; i <= 10; i++) {
+    float d = fabsf(avg[i] - med);
+    if (d > best) { best = d; calSign = (avg[i] < med) ? -1 : 1; }
+  }
+  calContrast = 0;
+  if (calSign == 0) return false;
+  float v[6];
+  for (uint8_t i = 0; i < 6; i++) {
+    float x = avg[5 + i] - med;
+    v[i] = (calSign < 0) ? -x : x;
+  }
+  float s3 = 0;
+  for (uint8_t r = 0; r < 3; r++) {
+    int bi = 0;
+    for (int j = 1; j < 6; j++) if (v[j] > v[bi]) bi = j;
+    s3 += v[bi];
+    v[bi] = -1e9f;
+  }
+  calContrast = s3 / 3.0f;
+  return calContrast >= 150.0f;
+}
+
+// where is the line right now? pos = 0..15 (sensor index, 7.5 = centre). false = no (normal) line in view
+static bool calLine(float &pos) {
+  float f[NUM_SENSORS];
+  for (uint8_t i = 0; i < NUM_SENSORS; i++) f[i] = (float)raw[i];
+  float med = calMedianOf(f);
+  float thr = calContrast * 0.5f, sum = 0, wsum = 0;
+  int n = 0;
+  for (uint8_t i = 0; i < NUM_SENSORS; i++) {
+    float v = (calSign < 0) ? (med - f[i]) : (f[i] - med);
+    if (v > thr) { sum += v; wsum += v * (float)i; n++; }
+  }
+  if (n == 0 || n > 8) return false;
+  pos = wsum / sum;
+  return true;
+}
+
+// 0 = full turn done, 1 = no line at the start (plain timed turn), -2 = cancelled (OK pressed)
+static int calRotate(int spd) {
+  bool track = calStartView();
+  int slow = (spd * 60) / 100;                   // last part of the turn is slower = more exact stop
+  if (slow < 70)  slow = 70;
+  if (slow > spd) slow = spd;
+
+  uint32_t t0 = millis(), tl = t0;
+  float phi = 0;                                 // estimated turned angle in degrees (clockwise)
+  float wHold = 0;                               // measured turning speed, deg/s
+  float wp = 0, wt = 0, S = 0, lastPos = 0, prevOff = 0;
+  bool lastVis = false, fin = false;
+  int sgn = 0;                                   // +1 / -1: which way the line moves along the sensor index
+
+  while (millis() - t0 < CAL_SPIN_MAX_MS) {
+    if (!digitalRead(BTN_OK)) return -2;
+    uint32_t now = millis();
+    uint32_t el = now - t0;
+    float dt = (float)(now - tl);
+    tl = now;
+
+    int base = fin ? slow : spd;
+    int s = (el < 150) ? (int)((long)base * (long)el / 150L) : base;
+    drive(s, -s);                                // clockwise
+    calSample();
+
+    if (!track) {
+      if (el >= CAL_FALLBACK_MS) break;
+      continue;
+    }
+
+    float pos = 0;
+    bool vis = calLine(pos);
+
+    if (vis && lastVis) {                        // line seen twice in a row: measure how far it moved
+      float d = pos - lastPos;
+      if (fabsf(d) < 1.5f) {
+        if (sgn == 0) {
+          S += d;
+          if (el > 100 && fabsf(S) > 0.8f) sgn = (S > 0) ? 1 : -1;
+        } else {
+          float dphi = (float)sgn * d * CAL_SENSOR_DEG;
+          phi += dphi; wp += dphi; wt += dt;
+        }
+      }
+    } else if (!vis && sgn != 0) {               // line out of view: keep counting with the measured speed
+      phi += wHold * dt / 1000.0f;
+    }
+    if (wt >= 40.0f) {                           // update the measured turning speed every 40 ms
+      float w = wp / (wt / 1000.0f);
+      if (w > 20.0f) wHold = (wHold <= 0) ? w : (0.6f * wHold + 0.4f * w);
+      wp = 0; wt = 0;
+    }
+
+    // line comes back at the end of the sensor bar after (almost) a full turn -> final approach.
+    // (a line BEHIND the robot shows up after about half a turn: that one is ignored, phi is still small)
+    if (!fin && vis && !lastVis && sgn != 0 && phi > 270.0f && fabsf(pos - 7.5f) >= 4.0f) {
+      fin = true;
+      prevOff = 0;
+    }
+    if (fin && vis) {
+      float off = pos - 7.5f;                    // 0 = line under the middle of the sensor bar = start position
+      if (fabsf(off) < 1.0f || (prevOff != 0 && off * prevOff < 0)) break;
+      prevOff = off;
+    }
+    if (phi > 440.0f) break;                     // safety: should be home long ago
+
+    lastVis = vis;
+    lastPos = pos;
+  }
+  return track ? 0 : 1;
+}
+
+// small correction at the end: put the line exactly under the middle sensors
+static void calCenter() {
+  memcpy(minV, tMin, sizeof(minV));              // getError() needs the new min / max and polarity
+  memcpy(maxV, tMax, sizeof(maxV));
+  detectPolarity();
+
+  uint32_t t0 = millis(), lostMs = 0, lastMs = t0;
+  while (millis() - t0 < CAL_CENTER_MS) {
+    if (!digitalRead(BTN_OK)) break;
+    uint32_t now = millis();
+    readSensors();
+    float e = 0;
+    LineState st = getError(e);
+    if (st == LINE_OK) {
+      lostMs = 0;
+      if (fabsf(e) < 6.0f) break;                // centred
+      int sp = 55 + (int)(fminf(fabsf(e), 40.0f) * 0.8f);      // slower when close
+      if (e > 0) drive(sp, -sp);                 // line on the right -> turn clockwise
+      else       drive(-sp, sp);
+    } else if (st == LINE_LOST) {
+      lostMs += now - lastMs;                    // line out of view -> turn back clockwise
+      if (lostMs > 900) break;
+      drive(60, -60);
+    } else {
+      break;
+    }
+    lastMs = now;
+  }
+  drive(0, 0);
+}
+
 bool autoCalibrate() {
   waitRelease(BTN_OK);
   message("Auto Calibrate", "Hands Off! Starting", 1200);
@@ -982,28 +1174,18 @@ bool autoCalibrate() {
 
   digitalWrite(STBY, HIGH);
   bool cancelled = false;
-  uint32_t t0 = millis();
-  while (true) {
-    uint32_t el = millis() - t0;
-    if (!digitalRead(BTN_OK)) { cancelled = true; break; }
 
-    int s = (el < 250) ? (int)(CAL_SPEED * el / 250) : CAL_SPEED;
-    drive(s, -s);
+  int spin = (CAL_SPEED * CAL_SPIN_PCT) / 100;
+  if (spin < 60)  spin = 60;
+  if (spin > 180) spin = 180;
 
-    readSensors();
-    for (uint8_t i = 0; i < NUM_SENSORS; i++) {
-      if (raw[i] < tMin[i]) tMin[i] = raw[i];
-      if (raw[i] > tMax[i]) tMax[i] = raw[i];
-      calHist[i][raw[i] >> 6]++;
-    }
-
-    if (el >= CAL_MIN_MS) {
-      bool all = true;
-      for (uint8_t i = 0; i < NUM_SENSORS; i++)
-        if (tMax[i] <= tMin[i] || (tMax[i] - tMin[i]) < 200) { all = false; break; }
-      if (all) break;
-    }
-    if (el >= CAL_MAX_MS) break;
+  int r = calRotate(spin);                       // one full turn, clockwise
+  if (r == -2) {
+    cancelled = true;
+  } else {
+    drive(0, 0);
+    delay(80);
+    if (r == 0) calCenter();                     // line tracked: fine centring
   }
   brakeMotors();
 
